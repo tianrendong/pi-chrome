@@ -2,7 +2,7 @@
 
 All notable user-facing changes to `pi-chrome`.
 
-## Unreleased
+## 0.15.58 — 2026-12-11
 
 - **Empty `targetId` no longer means tab 0.** Models that fill every optional field sent `targetId: ""`, which became tab id 0 and failed with "No Chrome tab with id 0". Empty or whitespace target fields now count as omitted (in Pi and in the extension), so the call uses the session's automation tab.
 - **Long waits are no longer cut off at 25s.** `chrome_wait_for` and `chrome_navigate` with `timeoutMs` above 25s, and full-page screenshots, were stopped by the extension's 25s command limit. They now get their own deadline (max 120s).
