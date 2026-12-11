@@ -22,19 +22,133 @@
     return element.__piChromeUid;
   }
 
+  // ---- Same-origin iframes ----
+  // This script runs in the top frame only. Same-origin iframe documents are fully readable from here,
+  // so the snapshot walks them too: their elements get ordinary uids in the top-frame uid map, and all
+  // rects are reported in top-level viewport coordinates so Chrome input lands on them. Cross-origin
+  // frames are not readable; they are only reported as hints.
+  const FRAME_MAX_DEPTH = 3;
+  let docsCache = null;
+
+  function scanFrames() {
+    const docs = [document];
+    const sameOrigin = [];
+    const crossOrigin = [];
+    const walk = (doc, depth) => {
+      if (depth >= FRAME_MAX_DEPTH) return;
+      let frames = [];
+      try { frames = Array.from(doc.querySelectorAll("iframe, frame")); } catch {}
+      for (const frame of frames) {
+        if (!isElementVisible(frame)) continue;
+        let inner = null;
+        try { inner = frame.contentDocument; } catch {}
+        if (!inner || !inner.documentElement) {
+          crossOrigin.push(frame);
+          continue;
+        }
+        docs.push(inner);
+        sameOrigin.push(frame);
+        walk(inner, depth + 1);
+      }
+    };
+    walk(document, 0);
+    return { docs, sameOrigin, crossOrigin };
+  }
+
+  function allDocs() {
+    return docsCache ? docsCache.docs : scanFrames().docs;
+  }
+
+  function queryAll(selector) {
+    const out = [];
+    for (const doc of allDocs()) {
+      try { out.push(...doc.querySelectorAll(selector)); } catch {}
+    }
+    return out;
+  }
+
+  function queryFirst(selector) {
+    for (const doc of allDocs()) {
+      const found = doc.querySelector(selector);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  function viewOf(element) {
+    return element?.ownerDocument?.defaultView || window;
+  }
+
+  // Offset from an element's own frame viewport to the top-level viewport (0,0 in the top document).
+  function frameOffset(element) {
+    let x = 0;
+    let y = 0;
+    let win = viewOf(element);
+    while (win && win !== window && win.frameElement) {
+      const frame = win.frameElement;
+      const fr = frame.getBoundingClientRect();
+      const cs = viewOf(frame).getComputedStyle(frame);
+      x += fr.left + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0);
+      y += fr.top + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0);
+      win = viewOf(frame);
+    }
+    return { x, y };
+  }
+
+  function topRect(element) {
+    const r = element.getBoundingClientRect();
+    if (viewOf(element) === window) return r;
+    const o = frameOffset(element);
+    return { x: r.x + o.x, y: r.y + o.y, left: r.left + o.x, top: r.top + o.y, right: r.right + o.x, bottom: r.bottom + o.y, width: r.width, height: r.height };
+  }
+
+  function frameUrlOf(element) {
+    const view = viewOf(element);
+    if (view === window) return undefined;
+    try { return view.location.href; } catch { return "(iframe)"; }
+  }
+
+  function deepActiveElement() {
+    let el = document.activeElement;
+    while (el && (el.tagName === "IFRAME" || el.tagName === "FRAME")) {
+      let inner = null;
+      try { inner = el.contentDocument; } catch {}
+      if (!inner || !inner.activeElement || inner.activeElement === inner.body) break;
+      el = inner.activeElement;
+    }
+    return el;
+  }
+
   function isElementVisible(element) {
     if (!element || !element.getBoundingClientRect) return false;
-    const style = getComputedStyle(element);
+    const view = viewOf(element);
+    const style = view.getComputedStyle(element);
     if (style.visibility === "hidden" || style.display === "none") return false;
-    const rect = element.getBoundingClientRect();
-    if (rect.width === 0 || rect.height === 0) return false;
+    const local = element.getBoundingClientRect();
+    if (local.width === 0 || local.height === 0) return false;
+    if (view !== window) {
+      // An iframe clips its content: the element must be inside its own frame's viewport too.
+      if (local.bottom < 0 || local.right < 0 || local.top > view.innerHeight || local.left > view.innerWidth) return false;
+    }
+    const rect = view === window ? local : topRect(element);
     if (rect.bottom < 0 || rect.right < 0) return false;
     if (rect.top > innerHeight || rect.left > innerWidth) return false;
     return true;
   }
 
+  // x/y are top-level viewport coordinates.
   function occluderAt(x, y, expected) {
-    const top = document.elementFromPoint(x, y);
+    const doc = expected?.ownerDocument || document;
+    if (doc !== document) {
+      // The element's frame must itself be on top in its parent document.
+      const frame = doc.defaultView?.frameElement;
+      if (frame) {
+        const blocking = occluderAt(x, y, frame);
+        if (blocking) return blocking;
+      }
+    }
+    const o = doc === document ? { x: 0, y: 0 } : frameOffset(expected);
+    const top = doc.elementFromPoint(x - o.x, y - o.y);
     if (!top || top === expected) return null;
     if (expected && expected.contains(top)) return null;
     if (top.contains(expected)) return null;
@@ -51,15 +165,16 @@
 
   function accessibleLabel(element) {
     if (!element) return "";
+    const doc = element.ownerDocument || document;
     const labelledBy = element.getAttribute("aria-labelledby");
     if (labelledBy) {
-      const text = labelledBy.split(/\s+/).map((id) => document.getElementById(id)?.innerText || "").join(" ").trim();
+      const text = labelledBy.split(/\s+/).map((id) => doc.getElementById(id)?.innerText || "").join(" ").trim();
       if (text) return text;
     }
     const id = element.id;
     if (id) {
       try {
-        const label = document.querySelector(`label[for="${cssEscape(id)}"]`);
+        const label = doc.querySelector(`label[for="${cssEscape(id)}"]`);
         if (label?.innerText) return label.innerText;
       } catch {}
     }
@@ -210,8 +325,10 @@
   }
 
   function selectorFor(element) {
+    // Unique within the element's own document (an iframe's document for frame content).
+    const doc = element.ownerDocument || document;
     const unique = (selector) => {
-      try { return document.querySelectorAll(selector).length === 1; } catch { return false; }
+      try { return doc.querySelectorAll(selector).length === 1; } catch { return false; }
     };
     if (element.id && unique("#" + cssEscape(element.id))) return "#" + cssEscape(element.id);
     const attr = ["aria-label", "name", "placeholder", "data-testid", "role"].find((name) => element.getAttribute(name));
@@ -237,7 +354,8 @@
   function directHeadingText(element) {
     const labelledBy = element.getAttribute?.("aria-labelledby");
     if (labelledBy) {
-      const text = labelledBy.split(/\s+/).map((id) => document.getElementById(id)?.innerText || "").join(" ").replace(/\s+/g, " ").trim();
+      const doc = element.ownerDocument || document;
+      const text = labelledBy.split(/\s+/).map((id) => doc.getElementById(id)?.innerText || "").join(" ").replace(/\s+/g, " ").trim();
       if (text) return text.slice(0, 180);
     }
     const aria = element.getAttribute?.("aria-label");
@@ -248,10 +366,11 @@
   }
 
   function meaningfulContainerFor(element) {
+    const body = element.ownerDocument?.body || document.body;
     let current = element.parentElement;
     let fallback = current;
     let depth = 0;
-    while (current && current !== document.body && depth++ < 8) {
+    while (current && current !== body && depth++ < 8) {
       if (!isElementVisible(current)) { current = current.parentElement; continue; }
       const tag = current.tagName.toLowerCase();
       const role = (current.getAttribute("role") || "").toLowerCase();
@@ -267,12 +386,12 @@
       if (!fallback && rect.width > 20 && rect.height > 20) fallback = current;
       current = current.parentElement;
     }
-    return fallback || document.body;
+    return fallback || body;
   }
 
   function contextForElement(element) {
     const container = meaningfulContainerFor(element);
-    if (!container || container === document.body || container === element) return undefined;
+    if (!container || container === container.ownerDocument?.body || container === element) return undefined;
     return {
       uid: rememberElement(container),
       tag: container.tagName.toLowerCase(),
@@ -283,8 +402,8 @@
   }
 
   function summarizeElement(element, index) {
-    const rect = element.getBoundingClientRect();
-    const style = getComputedStyle(element);
+    const rect = topRect(element);
+    const style = viewOf(element).getComputedStyle(element);
     const cx = rect.left + rect.width / 2;
     const cy = rect.top + rect.height / 2;
     const occluded = occluderAt(cx, cy, element);
@@ -313,17 +432,18 @@
       pointerEvents: style.pointerEvents,
       occluded: occluded || undefined,
       context: contextForElement(element),
+      frame: frameUrlOf(element),
       rect: { x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) },
     };
   }
 
   function isInViewport(element) {
-    const rect = element.getBoundingClientRect();
+    const rect = topRect(element);
     return rect.bottom >= 0 && rect.right >= 0 && rect.top <= innerHeight && rect.left <= innerWidth;
   }
 
   function formSummaries() {
-    const fields = Array.from(document.querySelectorAll('input, textarea, select, [contenteditable="true"]'))
+    const fields = queryAll('input, textarea, select, [contenteditable="true"]')
       .filter(isElementVisible)
       .slice(0, 80)
       .map((element, index) => ({
@@ -332,7 +452,7 @@
         invalid: Boolean(element.matches?.(":invalid") || element.getAttribute("aria-invalid") === "true"),
         autocomplete: element.getAttribute("autocomplete") || undefined,
       }));
-    const submits = Array.from(document.querySelectorAll('button, input[type="submit"], [role="button"]'))
+    const submits = queryAll('button, input[type="submit"], [role="button"]')
       .filter(isElementVisible)
       .filter((element) => /submit|save|continue|next|send|sign in|log in|create|update|done/i.test(accessibleLabel(element) + " " + (element.getAttribute("type") || "")))
       .slice(0, 30)
@@ -352,7 +472,7 @@
     ];
     const regions = [];
     for (const [kind, selector] of landmarkSelectors) {
-      for (const element of Array.from(document.querySelectorAll(selector)).filter(isElementVisible).slice(0, 12)) {
+      for (const element of queryAll(selector).filter(isElementVisible).slice(0, 12)) {
         const headings = Array.from(element.querySelectorAll("h1,h2,h3,[role='heading']")).filter(isElementVisible).slice(0, 6).map((h) => textOf(h, 120));
         const actions = Array.from(element.querySelectorAll('a, button, input, textarea, select, [role="button"], [role="link"], [tabindex]:not([tabindex="-1"])')).filter(isElementVisible).slice(0, 8).map((a) => {
           const summary = summarizeElement(a, 0);
@@ -361,7 +481,7 @@
         regions.push({ kind, uid: rememberElement(element), label: accessibleLabel(element) || headings[0] || textOf(element, 100), headings, actions });
       }
     }
-    const headings = Array.from(document.querySelectorAll("h1,h2,h3,[role='heading']")).filter(isElementVisible).slice(0, 30).map((element) => ({
+    const headings = queryAll("h1,h2,h3,[role='heading']").filter(isElementVisible).slice(0, 30).map((element) => ({
       uid: rememberElement(element),
       level: Number(element.tagName?.slice(1)) || Number(element.getAttribute("aria-level")) || undefined,
       text: textOf(element, 180),
@@ -374,7 +494,7 @@
     const addToSection = (summary, kind) => {
       const source = getPiChromeState().elements[summary.uid];
       const container = source ? meaningfulContainerFor(source) : null;
-      if (!container || container === document.body) return;
+      if (!container || container === container.ownerDocument?.body) return;
       const uid = rememberElement(container);
       let section = byUid.get(uid);
       if (!section) {
@@ -430,7 +550,7 @@
       if (score > 0) candidates.push({ score, kind: "element", ...element });
     }
     const textNodes = [];
-    for (const block of Array.from(document.querySelectorAll("h1,h2,h3,h4,p,li,td,th,label,summary,[role='alert']")).filter(isElementVisible).slice(0, 300)) {
+    for (const block of queryAll("h1,h2,h3,h4,p,li,td,th,label,summary,[role='alert']").filter(isElementVisible).slice(0, 300)) {
       const text = textOf(block, 300);
       const score = tokenScore(text, query);
       if (score > 0) textNodes.push({ score, kind: "text", uid: rememberElement(block), tag: block.tagName.toLowerCase(), role: roleOf(block), text, rect: rectSummary(block) });
@@ -443,19 +563,19 @@
   }
 
   function rectSummary(element) {
-    const rect = element.getBoundingClientRect();
+    const rect = topRect(element);
     return { x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) };
   }
 
   function activeElementSummary() {
-    const el = document.activeElement;
-    if (!el || el === document.body || el === document.documentElement) return null;
+    const el = deepActiveElement();
+    if (!el || el === el.ownerDocument?.body || el === el.ownerDocument?.documentElement) return null;
     return summarizeElement(el, 0);
   }
 
   function modalSummary() {
     const selectors = 'dialog[open], [role="dialog"], [aria-modal="true"], [role="alertdialog"]';
-    const modal = Array.from(document.querySelectorAll(selectors)).find(isElementVisible);
+    const modal = queryAll(selectors).find(isElementVisible);
     if (!modal) return null;
     return { uid: rememberElement(modal), tag: modal.tagName.toLowerCase(), role: roleOf(modal), label: accessibleLabel(modal) || textOf(modal, 180), rect: rectSummary(modal) };
   }
@@ -497,7 +617,7 @@
 
   function visibleTextSnippets(maxChars) {
     const snippets = [];
-    const blocks = Array.from(document.querySelectorAll("h1,h2,h3,h4,p,li,td,th,label,summary,[role='alert']")).filter(isElementVisible);
+    const blocks = queryAll("h1,h2,h3,h4,p,li,td,th,label,summary,[role='alert']").filter(isElementVisible);
     let used = 0;
     for (const block of blocks) {
       if (!isInViewport(block) && snippets.length > 12) continue;
@@ -513,9 +633,43 @@
 
   function snapshotPage(maxElements, containingText, roleFilter, nearUid, mode, query, maxTextChars) {
     installPiChromeInstrumentation();
+    docsCache = scanFrames();
+    try {
+      return buildSnapshot(maxElements, containingText, roleFilter, nearUid, mode, query, maxTextChars, docsCache);
+    } finally {
+      docsCache = null;
+    }
+  }
+
+  function frameHints(frames) {
+    const hints = [];
+    const withContent = frames.sameOrigin.filter((frame) => {
+      try { return Boolean(frame.contentDocument?.body?.innerText?.trim()); } catch { return false; }
+    });
+    if (withContent.length) {
+      hints.push(`Includes ${withContent.length} same-origin iframe(s); their elements are marked "in iframe" and their uids work with chrome_click/fill/type/hover. chrome_evaluate and chrome_wait_for run in the top document: reach frame content via document.querySelector('iframe').contentDocument.`);
+    }
+    if (frames.crossOrigin.length) {
+      const srcs = frames.crossOrigin.slice(0, 3).map((frame) => frame.getAttribute("src") || "(no src)").map((src) => src.slice(0, 80));
+      hints.push(`${frames.crossOrigin.length} cross-origin iframe(s) cannot be inspected (${srcs.join(", ")}); use chrome_screenshot and coordinate input for their content.`);
+    }
+    return hints;
+  }
+
+  function frameList(frames) {
+    const describe = (frame, sameOrigin) => {
+      let url;
+      try { url = sameOrigin ? frame.contentDocument.location.href : undefined; } catch {}
+      return { uid: rememberElement(frame), sameOrigin, url: url || frame.getAttribute("src") || undefined, rect: rectSummary(frame) };
+    };
+    return [...frames.sameOrigin.map((f) => describe(f, true)), ...frames.crossOrigin.map((f) => describe(f, false))].slice(0, 20);
+  }
+
+  function buildSnapshot(maxElements, containingText, roleFilter, nearUid, mode, query, maxTextChars, frames) {
+    installPiChromeInstrumentation();
     mode = ["auto", "interactive", "forms", "pageMap", "text", "changes", "full"].includes(mode) ? mode : "auto";
     const fullTextLimit = Number(maxTextChars || (mode === "full" ? 30000 : mode === "text" ? 18000 : 6000));
-    let candidates = Array.from(document.querySelectorAll('a, button, input, textarea, select, summary, [role="button"], [role="link"], [role="menuitem"], [role="tab"], [role="checkbox"], [contenteditable="true"], [tabindex]:not([tabindex="-1"])'));
+    let candidates = queryAll('a, button, input, textarea, select, summary, [role="button"], [role="link"], [role="menuitem"], [role="tab"], [role="checkbox"], [contenteditable="true"], [tabindex]:not([tabindex="-1"])');
     if (containingText) {
       const needle = String(containingText).toLowerCase();
       candidates = candidates.filter((element) => accessibleLabel(element).toLowerCase().includes(needle));
@@ -527,20 +681,20 @@
     let near;
     if (nearUid) near = getPiChromeState().elements[nearUid];
     if (near) {
-      const nearRect = near.getBoundingClientRect();
+      const nearRect = topRect(near);
       const cx = nearRect.left + nearRect.width / 2;
       const cy = nearRect.top + nearRect.height / 2;
       candidates.sort((a, b) => {
-        const ra = a.getBoundingClientRect();
-        const rb = b.getBoundingClientRect();
+        const ra = topRect(a);
+        const rb = topRect(b);
         const da = Math.hypot(ra.left + ra.width / 2 - cx, ra.top + ra.height / 2 - cy);
         const db = Math.hypot(rb.left + rb.width / 2 - cx, rb.top + rb.height / 2 - cy);
         return da - db;
       });
     } else {
       candidates.sort((a, b) => {
-        const ar = a.getBoundingClientRect();
-        const br = b.getBoundingClientRect();
+        const ar = topRect(a);
+        const br = topRect(b);
         const avis = isInViewport(a) ? 0 : 1;
         const bvis = isInViewport(b) ? 0 : 1;
         return avis - bvis || ar.top - br.top || ar.left - br.left;
@@ -556,7 +710,13 @@
     const layout = layoutSections(elements, forms);
     const focused = activeElementSummary();
     const modal = modalSummary();
-    const bodyText = document.body ? document.body.innerText.replace(/\s+\n/g, "\n").trim() : "";
+    let bodyText = document.body ? document.body.innerText.replace(/\s+\n/g, "\n").trim() : "";
+    // Same-origin iframe text is part of what the user sees; top-level innerText omits it.
+    for (const doc of frames.docs.slice(1)) {
+      let frameText = "";
+      try { frameText = doc.body ? doc.body.innerText.replace(/\s+\n/g, "\n").trim() : ""; } catch {}
+      if (frameText) bodyText += `\n\n[iframe ${doc.location?.href || ""}]\n${frameText}`;
+    }
     const text = bodyText.slice(0, fullTextLimit);
     const snapshot = {
       title: document.title,
@@ -583,8 +743,10 @@
       layout,
       pageMap: map,
       matches: queryMatches(query, queryElements, map),
+      frames: frames.sameOrigin.length || frames.crossOrigin.length ? frameList(frames) : undefined,
       filter: { containingText: containingText || undefined, roleFilter: roleFilter || undefined, nearUid: nearUid || undefined },
     };
+    snapshot.summary.hints.push(...frameHints(frames));
     if (snapshot.modal) snapshot.summary.hints.push("A modal/dialog is visible; interact with it before the underlying page.");
     const disabledImportant = elements.find((el) => el.disabled && /submit|save|merge|continue|next|send|approve|login|sign in/i.test(el.label || ""));
     if (disabledImportant) snapshot.summary.hints.push(`${disabledImportant.uid} '${disabledImportant.label}' is disabled.`);
@@ -629,17 +791,18 @@
     const state = getPiChromeState();
     let element = null;
     if (uid) element = state.elements[uid];
-    if (!element && selector) element = document.querySelector(selector);
+    if (!element && selector) element = queryFirst(selector);
     if (!element || !element.isConnected) throw new Error(uid ? `No live element for uid: ${uid}. Take a fresh chrome_snapshot.` : `No element matches selector: ${selector}`);
     if (shouldScrollIntoView) element.scrollIntoView?.({ block: "center", inline: "center", behavior: "instant" });
     const summary = summarizeElement(element, 0);
+    const body = element.ownerDocument?.body || document.body;
     const ancestors = [];
     let current = element.parentElement;
-    while (current && current !== document.body && ancestors.length < 6) {
+    while (current && current !== body && ancestors.length < 6) {
       ancestors.push({ uid: rememberElement(current), tag: current.tagName.toLowerCase(), role: roleOf(current), label: accessibleLabel(current) || textOf(current, 100), selector: selectorFor(current) });
       current = current.parentElement;
     }
-    const container = element.closest?.('form, dialog, [role="dialog"], [aria-modal="true"], section, article, main, aside') || element.parentElement || document.body;
+    const container = element.closest?.('form, dialog, [role="dialog"], [aria-modal="true"], section, article, main, aside') || element.parentElement || body;
     const nearbyText = Array.from(container.querySelectorAll("h1,h2,h3,h4,p,li,label,[role='alert']"))
       .filter(isElementVisible)
       .slice(0, 24)
@@ -656,7 +819,7 @@
       fields: Array.from(form.querySelectorAll('input, textarea, select, [contenteditable="true"]')).filter(isElementVisible).slice(0, 30).map((node, index) => summarizeElement(node, index)),
       actions: Array.from(form.querySelectorAll('button, input[type="submit"], [role="button"]')).filter(isElementVisible).slice(0, 12).map((node, index) => summarizeElement(node, index)),
     } : undefined;
-    const rect = element.getBoundingClientRect();
+    const rect = topRect(element);
     const center = { x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2) };
     const clickSuggestion = summary.disabled || summary.inert || summary.pointerEvents === "none"
       ? undefined

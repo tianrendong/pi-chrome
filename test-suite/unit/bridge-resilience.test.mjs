@@ -89,12 +89,19 @@ test("a command result is posted exactly once, retried on transport failure, and
   assert.match(posts[0].error, /Unknown action/);
 });
 
-test("cdp.call widens only its own command deadline", () => {
+test("cdp.call and page.evaluate widen only their own command deadline", () => {
   const worker = loadWorker(async () => { throw new Error("offline"); });
   assert.equal(worker.commandTimeoutMs("page.click", { timeoutMs: 90_000 }), 25_000);
   assert.equal(worker.commandTimeoutMs("cdp.call", {}), 25_000);
   assert.equal(worker.commandTimeoutMs("cdp.call", { timeoutMs: 60_000 }), 65_000);
   assert.equal(worker.commandTimeoutMs("cdp.call", { timeoutMs: 10_000_000 }), 125_000, "capped below the MV3 worker lifetime");
+  assert.equal(worker.commandTimeoutMs("page.evaluate", {}), 25_000);
+  assert.equal(worker.commandTimeoutMs("page.evaluate", { timeoutMs: 60_000 }), 65_000);
+  assert.equal(worker.commandTimeoutMs("page.waitFor", { timeoutMs: 60_000 }), 65_000, "waitFor honors its own deadline");
+  assert.equal(worker.commandTimeoutMs("page.waitFor", {}), 25_000);
+  assert.equal(worker.commandTimeoutMs("page.navigate", { timeoutMs: 45_000 }), 50_000);
+  assert.equal(worker.commandTimeoutMs("page.screenshot", { fullPage: true }), 120_000);
+  assert.equal(worker.commandTimeoutMs("page.screenshot", {}), 25_000);
 });
 
 // ---- index.ts: a subagent session loads pi-chrome again in the same process. ----

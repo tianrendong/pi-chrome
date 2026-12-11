@@ -21,7 +21,7 @@ import { dirname, join, resolve } from "node:path";
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 
 type ToolTextResult = {
-	content: Array<{ type: "text"; text: string }>;
+	content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>;
 	details?: Record<string, unknown>;
 };
 
@@ -37,6 +37,9 @@ type PendingCommand = {
 	reject: (error: Error) => void;
 	timer: NodeJS.Timeout;
 	deliveredAt?: number;
+	// Restart the deadline when the extension picks the command up, so time spent queued behind other
+	// commands (the extension runs one at a time) does not count against it.
+	onDelivered?: () => void;
 };
 
 type BridgeResult = {
@@ -58,13 +61,29 @@ const PI_CHROME_VERSION = readPiChromeVersion();
 const PI_CHROME_GLOBAL_KEY = "__piChromeProfileBridgeLoaded__";
 // Authorization is kept on globalThis (separate from the singleton flag, which is cleared on
 // reload) so a /reload — which tears down and re-evaluates the module — does not silently drop
-// an active /chrome authorize grant.
-const PI_CHROME_AUTH_KEY = "__piChromeProfileBridgeAuth__";
+// an active /chrome authorize grant. Grants are keyed by session id so a grant does not carry into
+// /new, /resume, or /fork, which share this process (and globalThis) but get a new session id.
+// Subagents of an authorized session still inherit its grant while it runs (see restoreAuth).
+const PI_CHROME_AUTH_KEY = "__piChromeProfileBridgeAuthBySession__";
+// Per-session /chrome background setting, kept across /reload like the grant above. A plain
+// closure variable reset to "on" on every /reload, silently undoing /chrome background off.
+const PI_CHROME_BACKGROUND_KEY = "__piChromeBackgroundBySession__";
+// Pre-0.15.58 single-slot grant that applied to whichever session loaded next. Dropped on load.
+const PI_CHROME_LEGACY_AUTH_KEY = "__piChromeProfileBridgeAuth__";
 const DEFAULT_HOST = process.env.PI_CHROME_BRIDGE_HOST ?? "127.0.0.1";
 const DEFAULT_PORT = Number(process.env.PI_CHROME_BRIDGE_PORT ?? "17318");
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_TEXT_CHARS = 30_000;
 const MAX_ELEMENTS = 80;
+// Upper bound on how long a command may wait in the bridge queue behind commands the extension is
+// still running (it processes one at a time).
+const QUEUE_WAIT_MAX_MS = 120_000;
+// Caller deadline (clamped like the extension's) plus margin so the extension's precise timeout
+// error arrives before the bridge's generic one.
+const callerDeadlineMs = (requested: unknown, fallback: number): number => {
+	const n = Number(requested);
+	return Math.min(Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback, 120_000) + 8_000;
+};
 const BACKGROUND_PARAM_DESCRIPTION = "If true, avoid explicit Chrome focus/tab activation for this call. /chrome background on (default) enforces this for every call and ignores false. Ask the user to run /chrome background off to allow foreground work.";
 
 function truncateText(text: string, maxChars = MAX_TEXT_CHARS): string {
@@ -72,11 +91,92 @@ function truncateText(text: string, maxChars = MAX_TEXT_CHARS): string {
 	return `${text.slice(0, maxChars)}\n\n[truncated ${text.length - maxChars} characters]`;
 }
 
+// Serialize structured tool output within the output cap while keeping it valid JSON. Slicing the
+// serialized text (truncateText) cut strings mid-escape, so scripts that JSON.parse'd network/console
+// results crashed at position 30000. Instead: try pretty, then compact, then shorten the longest
+// strings, then drop the oldest array items, and record what was cut under `_truncated`.
+function fitJson(value: unknown, maxChars = MAX_TEXT_CHARS): string {
+	const pretty = JSON.stringify(value, null, 2);
+	if (pretty === undefined) return "undefined";
+	if (pretty.length <= maxChars) return pretty;
+	let compact = JSON.stringify(value);
+	if (compact.length <= maxChars) return compact;
+	const copy = JSON.parse(compact);
+	const budget = maxChars - 300;
+	let trimmedStrings = 0;
+	let omittedItems = 0;
+	const longestString = (root: any) => {
+		let best: { parent: any; key: string | number; value: string } | undefined;
+		const walk = (node: any) => {
+			if (!node || typeof node !== "object") return;
+			for (const key of Object.keys(node)) {
+				const child = node[key];
+				if (typeof child === "string") {
+					if (!best || child.length > best.value.length) best = { parent: node, key: Array.isArray(node) ? Number(key) : key, value: child };
+				} else walk(child);
+			}
+		};
+		walk(root);
+		return best;
+	};
+	const largestArray = (root: any) => {
+		let best: any[] | undefined;
+		const walk = (node: any) => {
+			if (!node || typeof node !== "object") return;
+			if (Array.isArray(node) && node.length > 1 && (!best || node.length > best.length)) best = node;
+			for (const key of Object.keys(node)) walk(node[key]);
+		};
+		walk(root);
+		return best;
+	};
+	for (let i = 0; i < 100 && compact.length > budget; i++) {
+		const hit = longestString(copy);
+		if (!hit || hit.value.length <= 2_000) break;
+		const keep = Math.max(2_000, hit.value.length - (compact.length - budget) - 200);
+		hit.parent[hit.key] = `${hit.value.slice(0, keep)}…[truncated ${hit.value.length - keep} chars]`;
+		const flag = `${hit.key}Truncated`;
+		if (!Array.isArray(hit.parent) && flag in hit.parent) hit.parent[flag] = true;
+		trimmedStrings++;
+		compact = JSON.stringify(copy);
+	}
+	for (let i = 0; i < 200 && compact.length > budget; i++) {
+		const array = largestArray(copy);
+		if (!array) break;
+		const drop = Math.max(1, Math.min(array.length - 1, Math.ceil((array.length * (compact.length - budget)) / compact.length)));
+		array.splice(0, drop);
+		omittedItems += drop;
+		compact = JSON.stringify(copy);
+	}
+	if (copy && typeof copy === "object" && !Array.isArray(copy)) {
+		copy._truncated = {
+			...(trimmedStrings ? { shortenedStrings: trimmedStrings } : {}),
+			...(omittedItems ? { omittedOldestItems: omittedItems } : {}),
+			note: `Output exceeded ${maxChars} chars; narrow the query (filters/limit) or fetch one item.`,
+		};
+		compact = JSON.stringify(copy);
+	}
+	return compact.length <= maxChars ? compact : truncateText(compact, maxChars);
+}
+
+// chrome_evaluate results are often JSON.stringify'd by the page script. Keep an oversized JSON string
+// parseable by refitting it; any other oversized string is cut with a marker.
+function fitJsonString(text: string, maxChars = MAX_TEXT_CHARS): string {
+	if (text.length <= maxChars) return text;
+	const first = text.trimStart()[0];
+	if (first === "{" || first === "[") {
+		try {
+			return fitJson(JSON.parse(text), maxChars);
+		} catch {}
+	}
+	return truncateText(text, maxChars);
+}
+
 function safeJson(value: unknown): string {
 	return JSON.stringify(value, null, 2);
 }
 
 const snapshotModeValues = ["auto", "interactive", "forms", "pageMap", "text", "changes", "full"] as const;
+const SNAPSHOT_MODE_DESCRIPTION = "One of: auto (default summary), interactive (actionable controls), forms (fields), pageMap (layout regions), text (page text), changes (diff since last snapshot), full (raw JSON).";
 
 function compactLine(value: unknown, max = 140): string {
 	const text = String(value ?? "").replace(/\s+/g, " ").trim();
@@ -86,6 +186,17 @@ function compactLine(value: unknown, max = 140): string {
 function rectText(rect: any): string {
 	if (!rect) return "?";
 	return `${rect.x},${rect.y} ${rect.width}x${rect.height}`;
+}
+
+// Short marker for elements that live in a same-origin iframe.
+function frameText(frame: unknown): string {
+	if (typeof frame !== "string" || !frame) return "";
+	let path = frame;
+	try {
+		const url = new URL(frame);
+		path = url.pathname || frame;
+	} catch {}
+	return ` [in iframe ${compactLine(path, 60)}]`;
 }
 
 function formatChromeSnapshot(snapshot: any): string {
@@ -118,7 +229,7 @@ function formatChromeSnapshot(snapshot: any): string {
 		for (const match of snapshot.matches.slice(0, 12)) {
 			if (match.kind === "text") lines.push(`- ${match.uid} text ${compactLine(match.text)} @ ${rectText(match.rect)}`);
 			else if (match.kind === "region") lines.push(`- ${match.uid} region ${compactLine(match.label)} headings=${(match.headings || []).map((h: string) => compactLine(h, 50)).join(" | ")}`);
-			else lines.push(`- ${match.uid} ${match.role || match.tag || "element"}${match.disabled ? " disabled" : ""} ${compactLine(match.label || match.selector)} @ ${rectText(match.rect)}`);
+			else lines.push(`- ${match.uid} ${match.role || match.tag || "element"}${match.disabled ? " disabled" : ""} ${compactLine(match.label || match.selector)}${frameText(match.frame)} @ ${rectText(match.rect)}`);
 		}
 	}
 	if (snapshot.mode === "pageMap" && snapshot.pageMap) {
@@ -151,16 +262,16 @@ function formatChromeSnapshot(snapshot: any): string {
 			const bits = [field.uid, field.role || field.tag, field.required ? "required" : "", field.invalid ? "invalid" : "", field.disabled ? "disabled" : "", compactLine(field.label || field.selector, 90)];
 			if (field.value) bits.push(`value=${compactLine(field.value, 50)}`);
 			else if (field.valueRedacted) bits.push("value=[redacted]");
-			lines.push(`- ${bits.filter(Boolean).join(" ")} @ ${rectText(field.rect)}`);
+			lines.push(`- ${bits.filter(Boolean).join(" ")}${frameText(field.frame)} @ ${rectText(field.rect)}`);
 		}
-		for (const submit of submits.slice(0, 8)) lines.push(`- ${submit.uid} submit/action${submit.disabled ? " disabled" : ""} ${compactLine(submit.label || submit.selector)} @ ${rectText(submit.rect)}`);
+		for (const submit of submits.slice(0, 8)) lines.push(`- ${submit.uid} submit/action${submit.disabled ? " disabled" : ""} ${compactLine(submit.label || submit.selector)}${frameText(submit.frame)} @ ${rectText(submit.rect)}`);
 	}
 	if (Array.isArray(snapshot.elements) && snapshot.mode !== "pageMap") {
 		lines.push("\n## Visible actions");
 		for (const el of snapshot.elements.slice(0, snapshot.mode === "interactive" ? 60 : 25)) {
 			const flags = [el.disabled ? "disabled" : "", el.occluded ? `occluded-by-${el.occluded.tag}` : ""].filter(Boolean).join(",");
 			const context = el.context?.label ? ` in ${el.context.uid} ${compactLine(el.context.label, 60)}` : "";
-			lines.push(`- ${el.uid} ${el.role || el.tag}${flags ? ` [${flags}]` : ""} ${compactLine(el.label || el.selector)}${context} @ ${rectText(el.rect)}`);
+			lines.push(`- ${el.uid} ${el.role || el.tag}${flags ? ` [${flags}]` : ""} ${compactLine(el.label || el.selector)}${context}${frameText(el.frame)} @ ${rectText(el.rect)}`);
 		}
 		if (snapshot.elements.length > (snapshot.mode === "interactive" ? 60 : 25)) lines.push(`- … ${snapshot.elements.length - (snapshot.mode === "interactive" ? 60 : 25)} more; retry with maxElements or mode=interactive`);
 	}
@@ -234,7 +345,7 @@ function formatCdpResult(method: string, value: unknown): ToolTextResult {
 			details: { value: { omitted: "oversized-result", chars: text.length, fields } },
 		};
 	}
-	return { content: [{ type: "text", text: truncateText(text) }], details: { value } };
+	return { content: [{ type: "text", text: value !== null && typeof value === "object" ? fitJson(value) : truncateText(text) }], details: { value } };
 }
 
 // chrome_screenshot writes a timestamped file per capture (plus -tileN files and a .json manifest for
@@ -526,7 +637,12 @@ class ChromeProfileBridge {
 		this.queue = [];
 		for (const waiter of this.waiters) waiter(undefined);
 		this.waiters = [];
+		// close() only stops new connections. The extension's keep-alive socket never goes idle (it
+		// re-polls /next at once), so after /reload it kept long-polling this stopped instance and the
+		// new instance never saw a poll ("extension is not polling, last seen never"). Drop every open
+		// connection so the extension reconnects to whichever instance now owns the port.
 		this.server?.close();
+		this.server?.closeAllConnections?.();
 		this.server = undefined;
 		this.mode = undefined;
 	}
@@ -539,6 +655,7 @@ class ChromeProfileBridge {
 	private sendLocal(action: string, params: Record<string, unknown>, timeoutMs = DEFAULT_TIMEOUT_MS, signal?: AbortSignal): Promise<unknown> {
 		const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 		const command = { id, action, params };
+		const enqueuedAt = Date.now();
 		return new Promise((resolveCommand, rejectCommand) => {
 			if (signal?.aborted) {
 				rejectCommand(new Error("Chrome command aborted"));
@@ -548,28 +665,54 @@ class ChromeProfileBridge {
 				if (signal) signal.removeEventListener("abort", onAbort);
 			};
 			const onAbort = () => {
-				clearTimeout(timer);
+				const entry = this.pending.get(id);
+				if (entry) clearTimeout(entry.timer);
 				this.pending.delete(id);
 				this.queue = this.queue.filter((queued) => queued.id !== id);
 				cleanupAbort();
 				rejectCommand(new Error("Chrome command aborted"));
 			};
-			const timer = setTimeout(() => {
+			const fail = () => {
 				const entry = this.pending.get(id);
 				this.pending.delete(id);
 				this.queue = this.queue.filter((queued) => queued.id !== id);
 				cleanupAbort();
 				rejectCommand(new Error(this.timeoutMessage(entry, timeoutMs)));
-			}, timeoutMs);
+			};
+			// While queued behind a command the extension is still running, keep waiting (bounded) instead
+			// of failing: the extension handles one command at a time, so parallel tool calls queue up.
+			// A dead extension (nothing in flight) still fails after timeoutMs.
+			const onQueueTimer = () => {
+				const entry = this.pending.get(id);
+				if (entry && !entry.deliveredAt && this.hasInFlightCommand(id) && Date.now() - enqueuedAt < QUEUE_WAIT_MAX_MS) {
+					entry.timer = setTimeout(onQueueTimer, Math.min(timeoutMs, 5_000));
+					return;
+				}
+				fail();
+			};
+			const timer = setTimeout(onQueueTimer, timeoutMs);
 			this.pending.set(id, {
 				command,
 				resolve: (value) => { cleanupAbort(); resolveCommand(value); },
 				reject: (err) => { cleanupAbort(); rejectCommand(err); },
 				timer,
+				onDelivered: () => {
+					const entry = this.pending.get(id);
+					if (!entry) return;
+					clearTimeout(entry.timer);
+					entry.timer = setTimeout(fail, timeoutMs);
+				},
 			});
 			if (signal) signal.addEventListener("abort", onAbort, { once: true });
 			this.enqueue(command);
 		});
+	}
+
+	private hasInFlightCommand(exceptId: string): boolean {
+		for (const [id, entry] of this.pending) if (id !== exceptId && entry.deliveredAt) return true;
+		// Between posting one result and its next /next poll the extension has nothing in flight, but
+		// it is alive and about to pick up the queue.
+		return this.lastSeenAt !== undefined && Date.now() - this.lastSeenAt < 2_000;
 	}
 
 	// Classify why a local command timed out so the agent isn't left guessing. The three
@@ -589,7 +732,7 @@ class ChromeProfileBridge {
 
 	private async sendViaOwner(action: string, params: Record<string, unknown>, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
 		const controller = new AbortController();
-		const timer = setTimeout(() => controller.abort(), timeoutMs + 2_000);
+		const timer = setTimeout(() => controller.abort(), timeoutMs + QUEUE_WAIT_MAX_MS + 2_000);
 		const forwardAbort = () => controller.abort();
 		if (signal) {
 			if (signal.aborted) controller.abort();
@@ -717,7 +860,10 @@ class ChromeProfileBridge {
 			// picked it up" from "extension is running it / failed to post a result".
 			if (command) {
 				const entry = this.pending.get(command.id);
-				if (entry) entry.deliveredAt = Date.now();
+				if (entry) {
+					entry.deliveredAt = Date.now();
+					entry.onDelivered?.();
+				}
 			}
 			// Re-read version on every /next so bumping package.json takes effect without pi restart.
 			const currentVersion = readPiChromeVersion();
@@ -811,8 +957,8 @@ type ChromeToolChangeEntry = {
 	at: number;
 };
 
-function StringEnum<T extends readonly [string, ...string[]]>(values: T) {
-	return Type.Union(values.map((value) => Type.Literal(value)) as [ReturnType<typeof Type.Literal>, ...ReturnType<typeof Type.Literal>[]]);
+function StringEnum<T extends readonly [string, ...string[]]>(values: T, options: { description?: string } = {}) {
+	return Type.Union(values.map((value) => Type.Literal(value)) as [ReturnType<typeof Type.Literal>, ...ReturnType<typeof Type.Literal>[]], options);
 }
 
 export default function (pi: ExtensionAPI): void {
@@ -820,7 +966,9 @@ export default function (pi: ExtensionAPI): void {
 	const currentRoot = extensionRoot();
 	const globalState = globalThis as typeof globalThis & {
 		[PI_CHROME_GLOBAL_KEY]?: { version: string; root: string; token?: symbol };
-		[PI_CHROME_AUTH_KEY]?: { until: number | "indefinite" };
+		[PI_CHROME_AUTH_KEY]?: Record<string, number | "indefinite">;
+		[PI_CHROME_BACKGROUND_KEY]?: Record<string, boolean>;
+		[PI_CHROME_LEGACY_AUTH_KEY]?: unknown;
 	};
 	const alreadyLoaded = globalState[PI_CHROME_GLOBAL_KEY];
 	// Only a *different* install root (two copies of pi-chrome) is a duplicate. A same-root re-entry is
@@ -840,18 +988,37 @@ export default function (pi: ExtensionAPI): void {
 	const bridge = new ChromeProfileBridge(DEFAULT_HOST, DEFAULT_PORT);
 	let backgroundEnabled = true;
 	let chromeAuthorizedUntil: number | "indefinite" | undefined;
-	// Restore an authorization that survived a /reload. Drop it if it already expired.
-	const persistedAuth = globalState[PI_CHROME_AUTH_KEY];
-	if (persistedAuth) {
-		if (persistedAuth.until === "indefinite" || persistedAuth.until > Date.now()) {
-			chromeAuthorizedUntil = persistedAuth.until;
-		} else {
-			delete globalState[PI_CHROME_AUTH_KEY];
+	delete globalState[PI_CHROME_LEGACY_AUTH_KEY];
+	// Session whose grant chromeAuthorizedUntil holds; set on session_start.
+	let authSessionId: string | undefined;
+	// Restore this session's grant after a /reload. A session with no grant of its own inherits one
+	// held by another session that is still running in this process: that is a subagent of an
+	// authorized parent. /new, /resume, and /fork start only after the previous session shut down
+	// and dropped its grant, so they start locked. Expired grants are dropped.
+	const restoreAuth = (sessionId: string | undefined): void => {
+		authSessionId = sessionId;
+		chromeAuthorizedUntil = undefined;
+		const store = globalState[PI_CHROME_AUTH_KEY];
+		if (!store || !sessionId) return;
+		const now = Date.now();
+		const live = (until: unknown): until is number | "indefinite" =>
+			until === "indefinite" || (typeof until === "number" && until > now);
+		for (const [id, until] of Object.entries(store)) if (!live(until)) delete store[id];
+		if (live(store[sessionId])) {
+			chromeAuthorizedUntil = store[sessionId];
+			return;
 		}
-	}
+		// Inherited grants are not stored under this session's id, so they never outlive the holder.
+		for (const until of Object.values(store)) {
+			if (until === "indefinite") { chromeAuthorizedUntil = until; return; }
+			if (chromeAuthorizedUntil === undefined || until > (chromeAuthorizedUntil as number)) chromeAuthorizedUntil = until;
+		}
+	};
 	const persistAuth = (): void => {
-		if (chromeAuthorizedUntil === undefined) delete globalState[PI_CHROME_AUTH_KEY];
-		else globalState[PI_CHROME_AUTH_KEY] = { until: chromeAuthorizedUntil };
+		if (!authSessionId) return; // No session yet: keep the grant in memory only.
+		const store = (globalState[PI_CHROME_AUTH_KEY] ??= {});
+		if (chromeAuthorizedUntil === undefined) delete store[authSessionId];
+		else store[authSessionId] = chromeAuthorizedUntil;
 	};
 	let chromeToolsRegistered = false;
 	let chromeToolsUsable = false;
@@ -1045,7 +1212,14 @@ export default function (pi: ExtensionAPI): void {
 		}
 		// Scope every action to this session's dedicated automation target and tab group.
 		const sessionKey = sessionKeyFor(sessionCtx);
-		let wireParams: Record<string, unknown> = { ...params, background, foreground: !background };
+		// Strict-schema models send "" / 0 for every omitted optional field. An empty targetId used to
+		// resolve to tab 0 ("No Chrome tab with id 0"); drop empty selectors so they mean "omitted".
+		const cleaned: Record<string, unknown> = { ...params };
+		for (const key of ["targetId", "urlIncludes", "titleIncludes", "selector", "uid", "url", "host", "initScript", "query", "nearUid", "roleFilter", "containingText", "filter", "method"]) {
+			if (typeof cleaned[key] === "string" && (cleaned[key] as string).trim() === "") delete cleaned[key];
+		}
+		if (cleaned.port === 0) delete cleaned.port;
+		let wireParams: Record<string, unknown> = { ...cleaned, background, foreground: !background, backgroundPolicy: backgroundEnabled };
 		if (sessionKey !== undefined && params.sessionKey === undefined) wireParams.sessionKey = sessionKey;
 		const sessionTitle = sessionCtx !== undefined ? sessionGroupTitle(sessionCtx) : undefined;
 		// Any tab Pi opens through tab.new/tab.group must use THIS session's group, even if a caller
@@ -1081,8 +1255,14 @@ export default function (pi: ExtensionAPI): void {
 
 	pi.on("session_start", async (_event, ctx) => {
 		sessionCtx = ctx;
+		// Only this session's own grant survives (a /reload keeps the session id); a new, resumed,
+		// forked, or subagent session starts locked.
+		restoreAuth(ctx.sessionManager?.getSessionId?.());
+		// A /reload keeps the session id, so its background setting survives; any other session starts
+		// with the default (on), including subagents.
+		backgroundEnabled = (authSessionId && globalState[PI_CHROME_BACKGROUND_KEY]?.[authSessionId]) ?? true;
 		await bridge.start();
-		// Reestablish in-memory state after a /reload restored chromeAuthorizedUntil from globalThis.
+		// Reestablish in-memory state after a /reload restored this session's grant from globalThis.
 		if (chromeControlAuthorized()) {
 			activateChromeTools();
 			chromeToolsUsable = true;
@@ -1102,6 +1282,10 @@ export default function (pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_shutdown", async (event) => {
+		// Leaving this session (quit, /new, /resume, /fork) ends its grant; only /reload keeps it.
+		// Drop it first so the next session can never see it, even if cleanup below fails.
+		if (event?.reason !== "reload" && authSessionId) delete globalState[PI_CHROME_AUTH_KEY]?.[authSessionId];
+		if (event?.reason !== "reload" && authSessionId) delete globalState[PI_CHROME_BACKGROUND_KEY]?.[authSessionId];
 		clearAuthExpiryTimer();
 		clearCountdownInterval();
 		// /reload continues the same session. On exit, give Chrome a bounded opportunity to
@@ -1136,7 +1320,8 @@ export default function (pi: ExtensionAPI): void {
 
 Tab/window isolation (important):
 - pi-chrome owns a dedicated automation window/tab. When a chrome_* tool runs with no explicit target, it acts on that pi-chrome-owned target — it never reuses or overwrites the user's currently active tab. The dedicated target is created on first use and reused afterward.
-- To act on a specific *existing* tab (e.g. one the user asks you to use), pass targetId/urlIncludes/titleIncludes. Without one of those, assume you are working in pi-chrome's own automation target.
+- Work in pi-chrome's own tabs: omit targetId/urlIncludes/titleIncludes (the session's automation tab), or open more with \`chrome_tab new\`. New tabs share the user's signed-in profile, so they are already logged in.
+- Do not target the user's existing tabs just because one is open on the right page. Only pass targetId/urlIncludes/titleIncludes for a user tab when the user clearly wants you to act in that tab (e.g. "finish the form in my open tab", "use the tab I have open"). Tabs you opened with \`chrome_tab new\` are yours to target.
 - pi-chrome's automation target may be closed automatically when Chrome control is revoked; user tabs/windows are never closed by pi-chrome.
 
 Capability model (important):
@@ -1269,6 +1454,7 @@ Usage rules:
 		}
 
 		const nextLabel = backgroundEnabled ? "on" : "off";
+		if (authSessionId) (globalState[PI_CHROME_BACKGROUND_KEY] ??= {})[authSessionId] = backgroundEnabled;
 		ctx.ui.notify(`Run in background → ${nextLabel}. ${BACKGROUND_DESC[nextLabel]}`, "info");
 	};
 
@@ -1485,6 +1671,15 @@ Usage rules:
 		if (chromeToolsRegistered) return;
 		chromeToolsRegistered = true;
 
+		// Bridge deadline for commands with a caller-widened CDP deadline (chrome_cdp, chrome_evaluate).
+		// Stays above the worker's (CDP deadline + 5s grace, capped at 120s) so the precise "timed out"
+		// error wins over the generic bridge timeout.
+		const bridgeTimeoutForCdpDeadline = (timeoutMs: unknown): number => {
+			const requested = Number(timeoutMs);
+			if (!Number.isFinite(requested) || requested <= 0) return DEFAULT_TIMEOUT_MS;
+			return Math.max(DEFAULT_TIMEOUT_MS, Math.min(Math.floor(requested), 120_000) + 10_000);
+		};
+
 	pi.registerTool({
 		name: "chrome_launch",
 		label: "Chrome Bridge Setup",
@@ -1526,14 +1721,15 @@ Usage rules:
 	pi.registerTool({
 		name: "chrome_tab",
 		label: "Chrome Tab",
-		description: "List, create, activate, close, group, ungroup, or inspect tabs in the user's existing Chrome profile via the companion extension. New/grouped tabs always use this session's Pi tab group. Background mode keeps new tabs inactive and blocks activate; ask the user to run /chrome background off for foreground/watch mode. activate/close/group/ungroup require a target (targetId/urlIncludes/titleIncludes); with no target they act on this session's pi-chrome automation tab if one exists, and otherwise error rather than touching the user's active tab.",
+		description: "List, create, activate, close, group, ungroup, or inspect tabs in the user's existing Chrome profile via the companion extension. Use list to inspect tabs, not to pick a user tab to drive: open a new tab instead unless the user clearly wants you to act in their existing tab. New/grouped tabs always use this session's Pi tab group. Background mode keeps new tabs inactive and blocks activate; ask the user to run /chrome background off for foreground/watch mode. activate/close/group/ungroup require a target (targetId/urlIncludes/titleIncludes); with no target they act on this session's pi-chrome automation tab if one exists, and otherwise error rather than touching the user's active tab.",
 		promptSnippet: "List/open/activate/close/group existing Chrome tabs through the companion extension.",
 		parameters: Type.Object({
 			action: StringEnum(tabActionValues),
 			url: Type.Optional(Type.String({ description: "URL for action=new." })),
 			targetId: Type.Optional(Type.String({ description: "Chrome tab id for activate/close/group/ungroup." })),
-			urlIncludes: Type.Optional(Type.String({ description: "Match the target tab by URL substring for activate/close/group/ungroup." })),
-			titleIncludes: Type.Optional(Type.String({ description: "Match the target tab by title substring for activate/close/group/ungroup." })),
+			urlIncludes: Type.Optional(Type.String({ description: "Match the target tab by URL substring for activate/close/group/ungroup; for list, only tabs whose URL contains it." })),
+			titleIncludes: Type.Optional(Type.String({ description: "Match the target tab by title substring for activate/close/group/ungroup; for list, only tabs whose title contains it." })),
+			piOnly: Type.Optional(Type.Boolean({ description: "For list: only tabs in this Pi session's tab group." })),
 			group: Type.Optional(Type.Boolean({ description: "Deprecated; ignored. Pi-created tabs always join this session's own tab group." })),
 			groupTitle: Type.Optional(Type.String({ description: "Deprecated for action=new/group; ignored so one Pi session uses one tab group ('Pi Session: <name-or-id>')." })),
 			groupColor: Type.Optional(Type.String({ description: "Tab group color for action=group/new: grey, blue, red, yellow, green, pink, purple, cyan, or orange. Defaults to blue." })),
@@ -1550,8 +1746,18 @@ Usage rules:
 			}
 			const result = await authorizedBridgeSend(`tab.${params.action}`, forwarded, DEFAULT_TIMEOUT_MS, signal);
 			if (params.action === "list") {
-				const tabs = result as Array<{ id: number; title: string; url: string; active: boolean; windowId: number; group?: { title?: string } | null }>;
-				const text = tabs.map((tab) => `${tab.id}\t${tab.active ? "*" : " "}\t${tab.group?.title ? `[${tab.group.title}] ` : ""}${tab.title || "(untitled)"}\t${tab.url}`).join("\n") || "No tabs.";
+				const all = result as Array<{ id: number; title: string; url: string; active: boolean; windowId: number; group?: { title?: string } | null }>;
+				// Filter on the Node side so a list does not dump every tab in every window (~10K chars).
+				const urlNeedle = params.urlIncludes?.trim();
+				const titleNeedle = params.titleIncludes?.trim().toLowerCase();
+				const groupTitle = params.piOnly ? sessionGroupTitle(ctx) : undefined;
+				const tabs = all.filter((tab) =>
+					(!urlNeedle || (tab.url || "").includes(urlNeedle)) &&
+					(!titleNeedle || (tab.title || "").toLowerCase().includes(titleNeedle)) &&
+					(!groupTitle || tab.group?.title === groupTitle));
+				const lines = tabs.map((tab) => `${tab.id}\t${tab.active ? "*" : " "}\t${tab.group?.title ? `[${tab.group.title}] ` : ""}${compactLine(tab.title || "(untitled)", 90)}\t${compactLine(tab.url, 160)}`);
+				const filtered = tabs.length !== all.length ? `\n(${tabs.length} of ${all.length} tabs match)` : "";
+				const text = lines.length ? `${truncateText(lines.join("\n"))}${filtered}` : `No matching tabs (${all.length} open).`;
 				return { content: [{ type: "text", text }], details: { tabs } };
 			}
 			return { content: [{ type: "text", text: safeJson(result) }], details: { result: result as Json } };
@@ -1569,7 +1775,7 @@ Usage rules:
 			urlIncludes: Type.Optional(Type.String()),
 			titleIncludes: Type.Optional(Type.String()),
 			maxElements: Type.Optional(Type.Number({ default: MAX_ELEMENTS })),
-			mode: Type.Optional(StringEnum(snapshotModeValues)),
+			mode: Type.Optional(StringEnum(snapshotModeValues, { description: SNAPSHOT_MODE_DESCRIPTION })),
 			query: Type.Optional(Type.String({ description: "Find/rank elements, regions, and text matching this phrase, e.g. 'merge button', 'email error', 'approve PR'." })),
 			maxTextChars: Type.Optional(Type.Number({ description: "Max body text chars included in the underlying snapshot. Defaults are smaller for concise modes." })),
 			containingText: Type.Optional(Type.String({ description: "Only return elements whose label/text contains this string (case-insensitive). Useful when the page has many controls." })),
@@ -1598,7 +1804,7 @@ Usage rules:
 		promptSnippet: "Find matching controls/text/regions in Chrome by natural-language query and return stable uids.",
 		parameters: Type.Object({
 			query: Type.String({ description: "What to find, e.g. 'merge button', 'email error', 'approve PR', 'search box'." }),
-			mode: Type.Optional(StringEnum(snapshotModeValues)),
+			mode: Type.Optional(StringEnum(snapshotModeValues, { description: SNAPSHOT_MODE_DESCRIPTION })),
 			maxElements: Type.Optional(Type.Number({ default: MAX_ELEMENTS })),
 			targetId: Type.Optional(Type.String()),
 			urlIncludes: Type.Optional(Type.String()),
@@ -1682,7 +1888,7 @@ Usage rules:
 			port: Type.Optional(Type.Number()),
 		}),
 		async execute(_id, params, signal): Promise<ToolTextResult> {
-			const result = await authorizedBridgeSend("page.navigate", params, (params.timeoutMs ?? 15_000) + 2_000, signal);
+			const result = await authorizedBridgeSend("page.navigate", params, callerDeadlineMs(params.timeoutMs, 15_000), signal);
 			return { content: [{ type: "text", text: `Navigated to ${params.url}${params.initScript ? " (with initScript)" : ""}` }], details: { result: result as Json } };
 		},
 	});
@@ -1691,11 +1897,12 @@ Usage rules:
 		name: "chrome_evaluate",
 		label: "Chrome Evaluate",
 		description:
-			"Evaluate JavaScript in an existing Chrome tab through the companion extension. Runs in the page context and returns JSON-serializable values when possible. Background mode (default) blocks explicit focus/tab activation even with background=false; /chrome background off allows foreground/watch mode.",
+			"Evaluate JavaScript in an existing Chrome tab through the companion extension. Runs in the page context and returns JSON-serializable values when possible. A returned promise is awaited and must settle within timeoutMs (default 5000). Hidden tabs (inactive, minimized, covered) throttle setTimeout and pause requestAnimationFrame, so prefer synchronous code or chrome_wait_for over timer/frame loops. Background mode (default) blocks explicit focus/tab activation even with background=false; /chrome background off allows foreground/watch mode.",
 		promptSnippet: "Evaluate JavaScript in the active Chrome tab through the companion extension.",
 		parameters: Type.Object({
 			expression: Type.String(),
-			awaitPromise: Type.Optional(Type.Boolean({ default: true })),
+			awaitPromise: Type.Optional(Type.Boolean({ default: true, description: "Set false to start an async script without waiting for it (returns immediately; use chrome_wait_for to poll for its result)." })),
+			timeoutMs: Type.Optional(Type.Number({ description: "Deadline in milliseconds for the expression (including an awaited promise) to settle. Default 5000, max 120000. Raise it only for scripts that legitimately run long." })),
 			targetId: Type.Optional(Type.String()),
 			urlIncludes: Type.Optional(Type.String()),
 			titleIncludes: Type.Optional(Type.String()),
@@ -1704,13 +1911,13 @@ Usage rules:
 			port: Type.Optional(Type.Number()),
 		}),
 		async execute(_id, params, signal): Promise<ToolTextResult> {
-			const value = await authorizedBridgeSend("page.evaluate", params, DEFAULT_TIMEOUT_MS, signal);
+			const value = await authorizedBridgeSend("page.evaluate", params, bridgeTimeoutForCdpDeadline(params.timeoutMs), signal);
 			const text = value === undefined
 				? "undefined"
 				: typeof value === "string"
-					? value
-					: safeJson(value) ?? "undefined";
-			return { content: [{ type: "text", text: truncateText(text) }], details: { value: value as Json } };
+					? fitJsonString(value)
+					: fitJson(value);
+			return { content: [{ type: "text", text }], details: { value: value as Json } };
 		},
 	});
 
@@ -1861,7 +2068,7 @@ Usage rules:
 			port: Type.Optional(Type.Number()),
 		}),
 		async execute(_id, params, signal): Promise<ToolTextResult> {
-			const result = await authorizedBridgeSend("page.waitFor", params, (params.timeoutMs ?? 10_000) + 2_000, signal);
+			const result = await authorizedBridgeSend("page.waitFor", params, callerDeadlineMs(params.timeoutMs, 10_000), signal);
 			return { content: [{ type: "text", text: `Observed ${params.kind}: ${params.value}` }], details: { result: result as Json } };
 		},
 	});
@@ -1883,7 +2090,7 @@ Usage rules:
 		}),
 		async execute(_id, params, signal): Promise<ToolTextResult> {
 			const result = await authorizedBridgeSend("page.console.list", params, DEFAULT_TIMEOUT_MS, signal);
-			return { content: [{ type: "text", text: truncateText(safeJson(result)) }], details: { result: result as Json } };
+			return { content: [{ type: "text", text: fitJson(result) }], details: { result: result as Json } };
 		},
 	});
 
@@ -1896,6 +2103,9 @@ Usage rules:
 		parameters: Type.Object({
 			includePreservedRequests: Type.Optional(Type.Boolean({ description: "Include captured requests from earlier locations in the same tab/session." })),
 			clear: Type.Optional(Type.Boolean({ description: "Clear the captured request log after reading." })),
+			filter: Type.Optional(Type.String({ description: "Only requests whose URL contains this substring (case-insensitive), e.g. 'graphql' or '/api/users'." })),
+			method: Type.Optional(Type.String({ description: "Only requests with this HTTP method, e.g. GET or POST." })),
+			limit: Type.Optional(Type.Number({ description: "Return only the newest N matching requests." })),
 			targetId: Type.Optional(Type.String()),
 			urlIncludes: Type.Optional(Type.String()),
 			titleIncludes: Type.Optional(Type.String()),
@@ -1905,7 +2115,7 @@ Usage rules:
 		}),
 		async execute(_id, params, signal): Promise<ToolTextResult> {
 			const result = await authorizedBridgeSend("page.network.list", params, DEFAULT_TIMEOUT_MS, signal);
-			return { content: [{ type: "text", text: truncateText(safeJson(result)) }], details: { result: result as Json } };
+			return { content: [{ type: "text", text: fitJson(result) }], details: { result: result as Json } };
 		},
 	});
 
@@ -1925,7 +2135,7 @@ Usage rules:
 		}),
 		async execute(_id, params, signal): Promise<ToolTextResult> {
 			const result = await authorizedBridgeSend("page.network.get", params, DEFAULT_TIMEOUT_MS, signal);
-			return { content: [{ type: "text", text: truncateText(safeJson(result)) }], details: { result: result as Json } };
+			return { content: [{ type: "text", text: fitJson(result) }], details: { result: result as Json } };
 		},
 	});
 
@@ -1941,6 +2151,7 @@ Usage rules:
 			quality: Type.Optional(Type.Number({ minimum: 0, maximum: 100, description: "JPEG quality 0-100." })),
 			fullPage: Type.Optional(Type.Boolean({ description: "Capture full-page tiles plus a JSON manifest. Temporarily scrolls the target page; does not activate background tabs." })),
 			retentionDays: Type.Optional(Type.Number({ minimum: 0, description: "Default-folder captures older than this many days are pruned (the newest 20 are always kept). Default 7; 0 disables pruning. Explicit paths are never pruned." })),
+			attach: Type.Optional(Type.Boolean({ description: "Also return the image in the tool result so you can see it without a separate read (viewport captures only)." })),
 			targetId: Type.Optional(Type.String()),
 			urlIncludes: Type.Optional(Type.String()),
 			titleIncludes: Type.Optional(Type.String()),
@@ -1955,7 +2166,7 @@ Usage rules:
 			const defaultPath = join(screenshotDir, `${new Date().toISOString().replace(/[:.]/g, "-")}.${format}`);
 			const outputPath = params.path ? resolve(cwd, params.path) : defaultPath;
 			const prune = () => (params.path ? Promise.resolve(0) : pruneScreenshotDir(screenshotDir, params.retentionDays));
-			const result = (await authorizedBridgeSend("page.screenshot", params, params.fullPage ? 120_000 : DEFAULT_TIMEOUT_MS, signal)) as {
+			const result = (await authorizedBridgeSend("page.screenshot", params, params.fullPage ? 127_000 : DEFAULT_TIMEOUT_MS, signal)) as {
 				dataUrl?: string;
 				method?: string;
 				tab?: unknown;
@@ -1988,7 +2199,15 @@ Usage rules:
 			const base64 = result.dataUrl.replace(/^data:image\/(?:png|jpeg);base64,/, "");
 			await writeFile(outputPath, Buffer.from(base64, "base64"));
 			await prune();
-			return { content: [{ type: "text", text: `Saved Chrome screenshot to ${outputPath}` }], details: { path: outputPath, format, tab: result.tab, method: result.method } };
+			const saved = `Saved Chrome screenshot to ${outputPath}`;
+			if (params.attach) {
+				const mimeType = result.dataUrl.startsWith("data:image/jpeg") ? "image/jpeg" : "image/png";
+				return {
+					content: [{ type: "text", text: saved }, { type: "image", data: base64, mimeType }],
+					details: { path: outputPath, format, tab: result.tab, method: result.method },
+				};
+			}
+			return { content: [{ type: "text", text: saved }], details: { path: outputPath, format, tab: result.tab, method: result.method } };
 		},
 	});
 
@@ -2079,8 +2298,13 @@ Usage rules:
 			background: Type.Optional(Type.Boolean({ description: BACKGROUND_PARAM_DESCRIPTION })),
 		}),
 		async execute(_id, params, signal): Promise<ToolTextResult> {
-			const result = await authorizedBridgeSend("page.scroll", params, DEFAULT_TIMEOUT_MS, signal);
-			return { content: [{ type: "text", text: `Scrolled dy=${params.deltaY ?? 0} dx=${params.deltaX ?? 0}` }], details: { result: result as Json } };
+			const result = await authorizedBridgeSend("page.scroll", params, DEFAULT_TIMEOUT_MS, signal) as { input?: string; position?: { x: number; y: number }; after?: { x: number; y: number }; corrected?: { x: number; y: number }; container?: string; maxY?: number } | undefined;
+			const pos = result?.position ?? result?.after;
+			const parts = [`Scrolled dy=${params.deltaY ?? 0} dx=${params.deltaX ?? 0}`];
+			if (result?.input === "dom-fallback") parts.push("(DOM scroll: tab is hidden)");
+			if (result?.corrected && (result.corrected.x || result.corrected.y)) parts.push(`(wheel fell short; topped up dy=${Math.round(result.corrected.y)} dx=${Math.round(result.corrected.x)})`);
+			if (pos) parts.push(`→ ${result?.container ?? "document"} at x=${Math.round(pos.x)} y=${Math.round(pos.y)}`);
+			return { content: [{ type: "text", text: parts.join(" ") }], details: { result: result as Json } };
 		},
 	});
 
@@ -2134,13 +2358,7 @@ Usage rules:
 			if (unknownKeys.length > 0) {
 				throw new Error(`chrome_cdp received unknown top-level parameter(s): ${unknownKeys.join(", ")}. Put CDP fields inside "params", e.g. { method: "Runtime.evaluate", params: { expression: "1+1" } }.`);
 			}
-			// Keep the bridge deadline above the worker's (CDP deadline + 5s grace) so the precise
-			// "CDP <method> timed out" error wins.
-			const requested = Number(params.timeoutMs);
-			const bridgeTimeoutMs = Number.isFinite(requested) && requested > 0
-				? Math.max(DEFAULT_TIMEOUT_MS, Math.min(Math.floor(requested), 120_000) + 10_000)
-				: DEFAULT_TIMEOUT_MS;
-			const value = await authorizedBridgeSend("cdp.call", params, bridgeTimeoutMs, signal);
+			const value = await authorizedBridgeSend("cdp.call", params, bridgeTimeoutForCdpDeadline(params.timeoutMs), signal);
 			return formatCdpResult(params.method, value);
 		},
 	});

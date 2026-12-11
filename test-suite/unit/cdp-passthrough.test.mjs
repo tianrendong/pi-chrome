@@ -111,6 +111,43 @@ test("cdp.call honours timeoutMs and detaches a hung session", async () => {
   assert.equal(h.worker.cdpCallTimeoutMs({ timeoutMs: 999_999 }), 120_000);
 });
 
+test("page.evaluate honours timeoutMs and explains a stalled promise", async () => {
+  const h = harness({ respond: (method, params) => method === "Runtime.evaluate" && params.expression.includes("__stall__") ? "never" : undefined });
+  const started = Date.now();
+  await assert.rejects(
+    h.worker.dispatch("page.evaluate", { expression: "__stall__", timeoutMs: 60 }),
+    (error) => {
+      assert.match(error.message, /did not settle within 60ms/);
+      assert.match(error.message, /larger timeoutMs/);
+      assert.match(error.message, /side effects are not undone/);
+      assert.doesNotMatch(error.message, /^CDP Runtime\.evaluate/);
+      return true;
+    },
+  );
+  assert.ok(Date.now() - started < 2_000, "custom deadline used");
+  assert.equal(h.cdpMethods().filter((m) => m === "Runtime.evaluate").length, 1, "a timed-out eval is not re-sent");
+
+  // A hidden (inactive) tab is named as the likely cause.
+  h.chrome.tabs.get = async (id) => ({ id, windowId: 1, url: "https://fixture.test/", status: "complete", active: false });
+  await assert.rejects(
+    h.worker.dispatch("page.evaluate", { expression: "__stall__", timeoutMs: 60 }),
+    /is hidden because it is an inactive tab in its window[\s\S]*throttles setTimeout/,
+  );
+
+  // Fast expressions are unaffected, and other errors pass through unchanged.
+  assert.equal(await h.worker.dispatch("page.evaluate", { expression: "1 + 1", timeoutMs: 60 }), 2);
+  await assert.rejects(h.worker.dispatch("page.evaluate", { expression: "missingFn()" }), /chrome_evaluate failed/);
+});
+
+test("page.waitFor polls with the default per-eval deadline, not its total timeoutMs", async () => {
+  const seen = [];
+  const h = harness();
+  const realCdpEval = h.worker.cdpEval;
+  h.worker.cdpEval = (tabId, expression, evalParams, cdpOpts) => { seen.push(cdpOpts?.timeoutMs); return realCdpEval(tabId, expression, evalParams, cdpOpts); };
+  await h.worker.dispatch("page.waitFor", { kind: "expression", value: "true", timeoutMs: 60_000 });
+  assert.deepEqual([...new Set(seen)], [5_000]);
+});
+
 test("cdp.targets lists only the resolved tab's targets, never creates a target, and surfaces explicit misses", async () => {
   const h = harness({ targets: [
     { id: "a", tabId: 5, type: "page", url: "https://fixture.test/", attached: true },
@@ -165,6 +202,7 @@ function section(start, end) {
 const formatCdpResult = vm.runInNewContext(`${stripTypeScriptTypes(section("const CDP_OVERSIZE_JSON_CHARS", "\nfunction extensionRoot"))}; formatCdpResult`, {
   safeJson: (v) => JSON.stringify(v, null, 2),
   truncateText: (s) => (s.length > 30_000 ? `${s.slice(0, 30_000)}[truncated]` : s),
+  fitJson: (v) => { const s = JSON.stringify(v); return s.length > 30_000 ? `${s.slice(0, 30_000)}[truncated]` : s; },
 });
 
 test("chrome_cdp never returns screenshot/binary payloads or oversized details verbatim", () => {

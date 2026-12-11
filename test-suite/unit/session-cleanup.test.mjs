@@ -28,6 +28,7 @@ function harness(send, sessionKey = "session:test") {
     sessionCtx: {}, sessionKeyFor: () => sessionKey ?? undefined,
     clearAuthExpiryTimer() {}, clearCountdownInterval() {},
     globalState, PI_CHROME_GLOBAL_KEY: "loaded", instanceToken: token,
+    authSessionId: undefined, PI_CHROME_AUTH_KEY: "auth",
     pi: { on(name, handler) { assert.equal(name, "session_shutdown"); shutdown = handler; } },
   };
   vm.runInNewContext(`${helper}\n${listener}`, context);

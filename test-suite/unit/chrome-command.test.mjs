@@ -44,6 +44,7 @@ function harness({ until, background = true, mode = "server", choices = [], send
   const sandbox = {
     Date: { now: () => now }, PI_CHROME_VERSION: version,
     chromeAuthorizedUntil: until, backgroundEnabled: background,
+    authSessionId: undefined, globalState: {}, PI_CHROME_BACKGROUND_KEY: "__piChromeBackgroundBySession__",
     hostnameOf: (url) => new URL(url).hostname,
     sessionKeyFor: () => "session:alpha",
     bridge: {

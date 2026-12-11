@@ -65,13 +65,37 @@ test("typing into a hidden tab fails fast with the reason instead of silently dr
   assert.equal(h.inputs().length, 0, "no trusted input sent to a hidden page");
 });
 
-for (const [action, params] of [["key", { key: "Enter" }], ["hover", { x: 1, y: 1 }], ["scroll", { deltaY: 10 }], ["tap", { x: 1, y: 1 }], ["drag", { fromX: 1, fromY: 1, toX: 2, toY: 2 }]]) {
+for (const [action, params] of [["key", { key: "Enter" }], ["hover", { x: 1, y: 1 }], ["scroll", { deltaY: 10, domFallback: false }], ["tap", { x: 1, y: 1 }], ["drag", { fromX: 1, fromY: 1, toX: 2, toY: 2 }]]) {
   test(`${action} refuses hidden tabs before sending input`, async () => {
     const h = worker({ visibility: ["hidden"] });
     await assert.rejects(h.w.dispatch(`page.${action}`, { ...params, background: true }), new RegExp(`chrome\\.${action}: tab 2 is hidden`));
     assert.equal(h.inputs().length, 0);
   });
 }
+
+test("scroll falls back to DOM scrolling for hidden tabs instead of failing", async () => {
+  const h = worker({ visibility: ["hidden"] });
+  h.chrome.scripting.executeScript = async (options) => {
+    h.calls.push({ method: "scripting.executeScript", options });
+    return [{ result: { container: "document", before: { x: 0, y: 0 }, after: { x: 0, y: 600 }, maxY: 5000 } }];
+  };
+  const result = await h.w.dispatch("page.scroll", { deltaY: 600, background: true });
+  assert.equal(result.input, "dom-fallback");
+  assert.equal(result.after.y, 600);
+  assert.match(result.reason, /hidden/);
+  assert.equal(h.inputs().length, 0, "no wheel events sent to a hidden page");
+  const call = h.calls.find((c) => c.method === "scripting.executeScript");
+  assert.deepEqual(Array.from(call.options.args), [null, null, 600, 0, true]);
+});
+
+test("hidden-tab errors do not suggest background:false when background mode is enforced", async () => {
+  const h = worker({ visibility: ["hidden"] });
+  await assert.rejects(h.w.dispatch("page.key", { key: "Enter", background: true, backgroundPolicy: true }), (error) => {
+    assert.match(error.message, /Background mode is on/);
+    assert.doesNotMatch(error.message, /Pass background:false/);
+    return true;
+  });
+});
 
 test("click and fill use their DOM fallback immediately for hidden tabs, or reject with domFallback:false", async () => {
   const click = worker({ visibility: ["hidden"] });

@@ -462,7 +462,7 @@ function targetMetaSuffix(meta) {
 
 async function inputDebug(params) {
   // No explicit target: describe this session's automation tab if it exists, without creating one.
-  let tabId = params?.targetId !== undefined ? Number(params.targetId) : null;
+  let tabId = hasTargetId(params) ? Number(params.targetId) : null;
   if (tabId === null) {
     const owned = await resolveOwnedAutomationTarget(sessionKeyOf(params || {})).catch(() => null);
     tabId = owned?.id ?? null;
@@ -510,9 +510,12 @@ async function assertTabVisibleForInput(tab, params, label) {
   }
   const fresh = await chrome.tabs.get(tab.id).catch(() => tab);
   const win = typeof chrome.windows?.get === "function" ? await chrome.windows.get(fresh?.windowId ?? tab.windowId).catch(() => null) : null;
+  const remedy = params?.backgroundPolicy === true
+    ? `Background mode is on, so Pi will not bring the tab forward (background:false is ignored). Ask the user to bring Chrome forward or run /chrome background off.`
+    : `Pass background:false for this call (or run /chrome background off) to bring the tab forward.`;
   const error = new Error(
     `${label}: tab ${tab.id} is hidden because ${hiddenTabReason(fresh, win)}. Chrome ignores trusted input to hidden pages, so the events would be dropped. ` +
-    `Pass background:false for this call (or run /chrome background off) to bring the tab forward. chrome_click and chrome_fill can instead use their DOM fallback (untrusted page events).`,
+    `${remedy} chrome_click, chrome_fill, and chrome_scroll fall back to DOM events/scrolling automatically.`,
   );
   error.hiddenTab = true;
   error.windowState = win?.state;
@@ -557,7 +560,8 @@ setInterval(() => {
   }
 }, 5000);
 
-// Deadline policy for cdp.call. Callers may widen the per-command CDP deadline via params.timeoutMs,
+// Deadline policy for cdp.call and page.evaluate. Callers may widen the per-command CDP deadline via
+// params.timeoutMs,
 // clamped below the MV3 service-worker lifetime so a stuck command cannot pin the debugger forever.
 const CDP_CALL_MAX_TIMEOUT_MS = 120_000;
 const CDP_CALL_GRACE_MS = 5_000;
@@ -714,16 +718,17 @@ async function cdp(tabId, method, params, opts) {
 // Runtime.evaluate. Runtime.evaluate is a DevTools protocol command and is NOT subject to
 // the page's Content-Security-Policy, so it works on pages that ship `script-src 'self'`
 // without `'unsafe-eval'` (which blocks `eval`/`new Function`). Ensures the debugger is
-// attached first. Returns the raw CDP result ({ result, exceptionDetails }).
-async function cdpEval(tabId, expression, opts) {
+// attached first. Returns the raw CDP result ({ result, exceptionDetails }). `evalParams` extends the
+// Runtime.evaluate params; `cdpOpts` is passed to cdp() (e.g. { timeoutMs }).
+async function cdpEval(tabId, expression, evalParams, cdpOpts) {
   await attachDebugger(tabId);
   return cdp(tabId, "Runtime.evaluate", {
     expression,
     returnByValue: true,
     awaitPromise: true,
     userGesture: true,
-    ...(opts || {}),
-  });
+    ...(evalParams || {}),
+  }, cdpOpts);
 }
 
 function cdpExceptionText(details) {
@@ -743,23 +748,53 @@ function cdpIsSyntaxError(details) {
 }
 
 // Resolve target -> {x, y, rect} in viewport coords by running tiny script in tab.
+// Snapshot uids can name elements inside same-origin iframes, and selectors also search them (top
+// document first). Frame-local rects are converted to top-level viewport coordinates so Chrome
+// input lands on the element.
 async function resolveTargetInTab(tabId, params) {
   const results = await executeScriptWithFallback({
     target: { tabId, frameIds: [0] },
     world: "MAIN",
     func: (selector, uid, x, y) => {
       const state = window.__PI_CHROME_STATE__;
+      const deepQuery = (sel) => {
+        const walk = (doc, depth) => {
+          const found = doc.querySelector(sel);
+          if (found || depth >= 3) return found;
+          for (const frame of doc.querySelectorAll("iframe,frame")) {
+            let inner = null;
+            try { inner = frame.contentDocument; } catch {}
+            const hit = inner ? walk(inner, depth + 1) : null;
+            if (hit) return hit;
+          }
+          return null;
+        };
+        return walk(document, 0);
+      };
       let el = null;
       if (uid) {
         el = state && state.elements ? state.elements[uid] : null;
         if (!el || !el.isConnected) return { found: false, staleUid: true, reason: `snapshot uid ${uid} is stale; refresh chrome_snapshot`, url: location.href };
       } else if (selector) {
-        el = document.querySelector(selector);
+        el = deepQuery(selector);
       }
       if (el) {
+        // Chrome's scrollIntoView also scrolls same-origin ancestor frames.
         el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
         const r = el.getBoundingClientRect();
-        return { x: r.left + r.width / 2, y: r.top + r.height / 2, rect: { left: r.left, top: r.top, width: r.width, height: r.height }, tag: el.tagName, found: true };
+        let ox = 0, oy = 0;
+        const ownView = el.ownerDocument?.defaultView;
+        let win = ownView;
+        while (win && win !== window && win.frameElement) {
+          const frame = win.frameElement;
+          const fr = frame.getBoundingClientRect();
+          const cs = frame.ownerDocument.defaultView.getComputedStyle(frame);
+          ox += fr.left + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0);
+          oy += fr.top + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0);
+          win = frame.ownerDocument.defaultView;
+        }
+        const left = r.left + ox, top = r.top + oy;
+        return { x: left + r.width / 2, y: top + r.height / 2, rect: { left, top, width: r.width, height: r.height }, tag: el.tagName, inFrame: (ownView && ownView !== window) || undefined, found: true };
       }
       if (typeof x === "number" && typeof y === "number") return { x, y, rect: null, tag: null, found: true };
       return { found: false };
@@ -907,19 +942,38 @@ async function domClickFallback(tabId, params, cause) {
     world: "MAIN",
     func: (selector, uid, x, y) => {
       const state = window.__PI_CHROME_STATE__;
+      const deepQuery = (sel) => {
+        const walk = (doc, depth) => {
+          const found = doc.querySelector(sel);
+          if (found || depth >= 3) return found;
+          for (const frame of doc.querySelectorAll("iframe,frame")) {
+            let inner = null;
+            try { inner = frame.contentDocument; } catch {}
+            const hit = inner ? walk(inner, depth + 1) : null;
+            if (hit) return hit;
+          }
+          return null;
+        };
+        return walk(document, 0);
+      };
       let el = uid && state && state.elements ? state.elements[uid] : null;
       if (uid && (!el || !el.isConnected)) return { staleUid: true, reason: `snapshot uid ${uid} is stale; refresh chrome_snapshot`, url: location.href };
-      if (!el && selector) el = document.querySelector(selector);
+      if (!el && selector) el = deepQuery(selector);
       if (!el && typeof x === "number" && typeof y === "number") el = document.elementFromPoint(x, y);
       if (!el) throw new Error(`DOM fallback target not found: ${uid || selector || `${x},${y}`}`);
       el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+      // Use the element's own frame realm and frame-local coordinates (iframe content).
+      const ownView = el.ownerDocument?.defaultView;
+      const view = ownView && ownView !== window ? ownView : window;
+      const PE = view === window ? PointerEvent : view.PointerEvent;
+      const ME = view === window ? MouseEvent : view.MouseEvent;
       const rect = el.getBoundingClientRect();
-      const eventInit = { bubbles: true, cancelable: true, view: window, clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2, button: 0, buttons: 1 };
-      el.dispatchEvent(new PointerEvent("pointerdown", { ...eventInit, pointerId: 1, pointerType: "mouse", isPrimary: true }));
-      el.dispatchEvent(new MouseEvent("mousedown", eventInit));
+      const eventInit = { bubbles: true, cancelable: true, view, clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2, button: 0, buttons: 1 };
+      el.dispatchEvent(new PE("pointerdown", { ...eventInit, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+      el.dispatchEvent(new ME("mousedown", eventInit));
       if (typeof el.focus === "function") el.focus({ preventScroll: true });
-      el.dispatchEvent(new PointerEvent("pointerup", { ...eventInit, pointerId: 1, pointerType: "mouse", isPrimary: true, buttons: 0 }));
-      el.dispatchEvent(new MouseEvent("mouseup", { ...eventInit, buttons: 0 }));
+      el.dispatchEvent(new PE("pointerup", { ...eventInit, pointerId: 1, pointerType: "mouse", isPrimary: true, buttons: 0 }));
+      el.dispatchEvent(new ME("mouseup", { ...eventInit, buttons: 0 }));
       el.click();
       return { tag: el.tagName, url: location.href };
     },
@@ -954,7 +1008,9 @@ async function chromeInputClick(params) {
           let el = null;
           if (uid && state && state.elements && state.elements[uid]) el = state.elements[uid];
           else if (sel) el = document.querySelector(sel);
-          if (el && typeof el.focus === "function" && el === document.activeElement) {
+          const ownView = el?.ownerDocument?.defaultView;
+          const activeInOwnDoc = ownView && ownView !== window ? el.ownerDocument.activeElement : document.activeElement;
+          if (el && typeof el.focus === "function" && el === activeInOwnDoc) {
             try { el.blur(); el.focus({ preventScroll: true, focusVisible: false }); } catch {}
           }
         },
@@ -1028,7 +1084,14 @@ async function contentEditableInTab(tabId, selectAllParams = null) {
     target: { tabId, frameIds: [0] },
     world: "MAIN",
     func: (selector, uid, selectAll) => {
-      const active = document.activeElement;
+      // Focus inside a same-origin iframe shows up as the <iframe> in the top document.
+      let active = document.activeElement;
+      while (active && (active.tagName === "IFRAME" || active.tagName === "FRAME")) {
+        let inner = null;
+        try { inner = active.contentDocument; } catch {}
+        if (!inner || !inner.activeElement) break;
+        active = inner.activeElement;
+      }
       if (selectAll) {
         const state = window.__PI_CHROME_STATE__;
         const el = uid ? state?.elements?.[uid] : document.querySelector(selector);
@@ -1037,9 +1100,11 @@ async function contentEditableInTab(tabId, selectAllParams = null) {
         if (!active?.isContentEditable || !(el === active || el.contains(active) || active.contains(el))) {
           throw new Error("chrome.fill: requested contenteditable is not focused");
         }
-        const selection = window.getSelection();
+        const ownView = el.ownerDocument?.defaultView;
+        const inFrame = ownView && ownView !== window;
+        const selection = inFrame ? ownView.getSelection() : window.getSelection();
         if (!selection) throw new Error("Could not select contenteditable contents");
-        const range = document.createRange();
+        const range = (inFrame ? el.ownerDocument : document).createRange();
         range.selectNodeContents(el);
         selection.removeAllRanges();
         selection.addRange(range);
@@ -1051,9 +1116,12 @@ async function contentEditableInTab(tabId, selectAllParams = null) {
   return results?.[0]?.result === true;
 }
 
-async function typeTextInTab(tabId, text, perCharacter) {
+async function typeTextInTab(tabId, text, perCharacter, { insertText = false } = {}) {
   if (!text) return "none";
-  if (!perCharacter && await contentEditableInTab(tabId)) {
+  // chrome_fill passes insertText:true: one native edit (beforeinput/input with inputType insertText)
+  // instead of ~140ms of human-cadence key events per character, which made long fills take 10-25s
+  // and time out. chrome_type keeps key events for inputs; perCharacter forces them everywhere.
+  if (!perCharacter && (insertText || await contentEditableInTab(tabId))) {
     // One native edit avoids per-character delays and rich-editor render races.
     // Do not retry as keystrokes if insertion fails: it may already have applied.
     await cdp(tabId, "Input.insertText", { text });
@@ -1131,7 +1199,13 @@ async function readInputStateInTab(tabId, params) {
       let el = uid ? (state && state.elements ? state.elements[uid] : null) : null;
       if (uid && (!el || !el.isConnected)) el = null;
       if (!el && selector) el = document.querySelector(selector);
-      const active = document.activeElement;
+      let active = document.activeElement;
+      while (active && (active.tagName === "IFRAME" || active.tagName === "FRAME")) {
+        let inner = null;
+        try { inner = active.contentDocument; } catch {}
+        if (!inner || !inner.activeElement) break;
+        active = inner.activeElement;
+      }
       // The uid/selector can name a wrapper (role=textbox, label) rather than the element that
       // receives text. Prefer the focused carrier in that case so we do not report a false "" -> "".
       if (!carrierOf(el) && carrierOf(active)) el = active;
@@ -1151,9 +1225,11 @@ async function readInputStateInTab(tabId, params) {
       let caretOffset = null;
       if (carrier === "contenteditable") {
         try {
-          const selection = window.getSelection && window.getSelection();
+          const ownView = el.ownerDocument?.defaultView;
+          const inFrame = ownView && ownView !== window;
+          const selection = inFrame ? ownView.getSelection() : window.getSelection && window.getSelection();
           if (selection && selection.rangeCount > 0 && selection.anchorNode && el.contains(selection.anchorNode)) {
-            const range = document.createRange();
+            const range = (inFrame ? el.ownerDocument : document).createRange();
             range.selectNodeContents(el);
             range.setEnd(selection.anchorNode, selection.anchorOffset);
             caretOffset = range.toString().length;
@@ -1223,15 +1299,33 @@ async function domFillFallback(tabId, params, cause) {
     world: "MAIN",
     func: async (selector, uid, text, submit) => {
       const state = window.__PI_CHROME_STATE__;
+      const deepQuery = (sel) => {
+        const walk = (doc, depth) => {
+          const found = doc.querySelector(sel);
+          if (found || depth >= 3) return found;
+          for (const frame of doc.querySelectorAll("iframe,frame")) {
+            let inner = null;
+            try { inner = frame.contentDocument; } catch {}
+            const hit = inner ? walk(inner, depth + 1) : null;
+            if (hit) return hit;
+          }
+          return null;
+        };
+        return walk(document, 0);
+      };
       let el = uid && state && state.elements ? state.elements[uid] : null;
       if (uid && (!el || !el.isConnected)) return { staleUid: true, reason: `snapshot uid ${uid} is stale; refresh chrome_snapshot`, url: location.href };
-      if (!el && selector) el = document.querySelector(selector);
+      if (!el && selector) el = deepQuery(selector);
       if (!el) throw new Error(`DOM fallback target not found: ${uid || selector}`);
       el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
       if (typeof el.focus === "function") el.focus({ preventScroll: true });
       const value = String(text ?? "");
+      // Elements in a same-origin iframe belong to that frame's realm: use its prototypes/events.
+      const ownView = el.ownerDocument?.defaultView;
+      const inFrame = ownView && ownView !== window;
+      const R = inFrame ? ownView : { HTMLTextAreaElement, HTMLInputElement, InputEvent, Event };
       if ("value" in el) {
-        const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        const proto = el instanceof R.HTMLTextAreaElement ? R.HTMLTextAreaElement.prototype : R.HTMLInputElement.prototype;
         const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
         if (setter) setter.call(el, value);
         else el.value = value;
@@ -1240,12 +1334,12 @@ async function domFillFallback(tabId, params, cause) {
       } else {
         throw new Error(`DOM fallback target is not fillable: <${el.tagName.toLowerCase()}>`);
       }
-      el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: value }));
-      el.dispatchEvent(new Event("change", { bubbles: true }));
+      el.dispatchEvent(new R.InputEvent("input", { bubbles: true, inputType: "insertText", data: value }));
+      el.dispatchEvent(new R.Event("change", { bubbles: true }));
       if (submit) {
         const form = el.closest("form");
         if (form) form.requestSubmit ? form.requestSubmit() : form.submit();
-        else document.querySelector("button,[type=submit]")?.click();
+        else (inFrame ? el.ownerDocument : document).querySelector("button,[type=submit]")?.click();
       }
       return { valueMatches: "value" in el ? el.value === value : el.textContent === value, tag: el.tagName, url: location.href };
     },
@@ -1284,7 +1378,7 @@ async function chromeInputFill(params) {
       await selectAllAndDelete(tab.id);
     }
     const text = String(params.text || "");
-    const typing = await typeTextInTab(tab.id, text, params.perCharacter);
+    const typing = await typeTextInTab(tab.id, text, params.perCharacter, { insertText: true });
     if (params.submit) await chromeInputKey({ ...params, targetId: tab.id, key: "Enter" });
     return { input: "chrome", length: text.length, typing };
   } catch (error) {
@@ -1293,12 +1387,105 @@ async function chromeInputFill(params) {
   }
 }
 
+// Scroll the target's scroll container (or the document) by dy/dx, or with apply:false just read its
+// position. dy/dx always carry the intended direction, because the container is the nearest ancestor
+// that can scroll that way (measuring with 0/0 used to fall back to the document and mis-measure
+// nested scrollers). With no uid/selector it also suggests a wheel point over plain page content
+// (not an input, iframe, or nested scroller), since wheels over an <input> applied only ~80%.
+async function scrollInTab(tabId, params, dy, dx, { apply = true } = {}) {
+  const results = await executeScriptWithFallback({
+    target: { tabId, frameIds: [0] },
+    world: "MAIN",
+    func: (selector, uid, dy, dx, apply) => {
+      const state = window.__PI_CHROME_STATE__;
+      const deepQuery = (sel) => {
+        const walk = (doc, depth) => {
+          const found = doc.querySelector(sel);
+          if (found || depth >= 3) return found;
+          for (const frame of doc.querySelectorAll("iframe,frame")) {
+            let inner = null;
+            try { inner = frame.contentDocument; } catch {}
+            const hit = inner ? walk(inner, depth + 1) : null;
+            if (hit) return hit;
+          }
+          return null;
+        };
+        return walk(document, 0);
+      };
+      let el = null;
+      if (uid) {
+        el = state && state.elements ? state.elements[uid] : null;
+        if (!el || !el.isConnected) return { staleUid: true, reason: `snapshot uid ${uid} is stale; refresh chrome_snapshot` };
+      } else if (selector) {
+        el = deepQuery(selector);
+        if (!el) throw new Error(`DOM scroll fallback target not found: ${selector}`);
+      }
+      const scrollable = (node) => {
+        const view = node.ownerDocument?.defaultView || window;
+        const style = view.getComputedStyle(node);
+        const canY = dy && node.scrollHeight > node.clientHeight + 1 && /(auto|scroll|overlay)/.test(style.overflowY);
+        const canX = dx && node.scrollWidth > node.clientWidth + 1 && /(auto|scroll|overlay)/.test(style.overflowX);
+        return canY || canX;
+      };
+      let container = null;
+      for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
+        if (node === node.ownerDocument.documentElement || node === node.ownerDocument.body) break;
+        if (scrollable(node)) { container = node; break; }
+      }
+      const doc = el?.ownerDocument || document;
+      const target = container || doc.scrollingElement || doc.documentElement;
+      let point = null;
+      if (!el) {
+        const skip = /^(INPUT|TEXTAREA|SELECT|IFRAME|FRAME|EMBED|OBJECT|VIDEO|CANVAS)$/;
+        const plain = (hit) => {
+          if (!hit || skip.test(hit.tagName) || hit.isContentEditable) return false;
+          for (let node = hit; node && node.nodeType === 1; node = node.parentElement) {
+            if (node === document.documentElement || node === document.body) break;
+            if (skip.test(node.tagName) || scrollable(node)) return false;
+          }
+          return true;
+        };
+        outer: for (const fy of [0.5, 0.35, 0.65, 0.2, 0.8, 0.1, 0.9]) {
+          for (const fx of [0.5, 0.3, 0.7, 0.15, 0.85]) {
+            const x = Math.round(innerWidth * fx), y = Math.round(innerHeight * fy);
+            if (plain(document.elementFromPoint(x, y))) { point = { x, y }; break outer; }
+          }
+        }
+      }
+      const before = { x: target.scrollLeft, y: target.scrollTop };
+      if (apply && (dy || dx)) target.scrollBy({ top: dy || 0, left: dx || 0, behavior: "instant" });
+      const after = { x: target.scrollLeft, y: target.scrollTop };
+      return { container: container ? container.tagName : "document", before, after, maxY: target.scrollHeight - target.clientHeight, point };
+    },
+    args: [params.selector ?? null, params.uid ?? null, Number(dy) || 0, Number(dx) || 0, apply !== false],
+  }, `scroll in tab ${tabId}`);
+  const v = results?.[0]?.result;
+  if (v?.staleUid) throw new Error(v.reason);
+  return v;
+}
+
+// Hidden pages drop trusted wheel events. Scroll directly instead, so chrome_scroll works in
+// background mode like chrome_click/chrome_fill do.
+async function domScrollFallback(tabId, params, cause) {
+  const v = await scrollInTab(tabId, params, params.deltaY, params.deltaX);
+  return { input: "dom-fallback", reason: String(cause?.message || cause).slice(0, 300), ...v };
+}
+
 async function chromeInputScroll(params) {
+  // Each wheel event costs ~100ms (Chrome acks it after handling); cap the sequence so a long scroll
+  // takes seconds, not the 25s command limit.
+  const MAX_WHEEL_EVENTS = 30;
   const tab = await getTabByParams(params);
   await bringToFront(tab, params);
   await attachDebugger(tab.id);
-  await assertTabVisibleForInput(tab, params, "chrome.scroll");
-  const resolved = (params.selector || params.uid) ? await resolveTargetInTab(tab.id, params) : { x: 100, y: 100, rect: null };
+  try {
+    await assertTabVisibleForInput(tab, params, "chrome.scroll");
+  } catch (error) {
+    if (!error?.hiddenTab || params.domFallback === false) throw error;
+    return domScrollFallback(tab.id, params, error);
+  }
+  const start = await scrollInTab(tab.id, params, params.deltaY, params.deltaX, { apply: false }).catch(() => null);
+  const resolved = (params.selector || params.uid) ? await resolveTargetInTab(tab.id, params) : { x: start?.point?.x ?? 100, y: start?.point?.y ?? 100, rect: null };
   const x = resolved.rect ? resolved.rect.left + Math.min(resolved.rect.width, 800) / 2 : resolved.x;
   const y = resolved.rect ? resolved.rect.top + Math.min(resolved.rect.height, 600) / 2 : resolved.y;
   const totalY = params.deltaY || 0, totalX = params.deltaX || 0;
@@ -1324,7 +1511,7 @@ async function chromeInputScroll(params) {
     const arr = build(n);
     const s = arr.reduce((a, b) => a + b, 0);
     const peakStep = peak * (Math.max(...arr) / s);
-    if (peakStep <= PEAK_TARGET || n >= 240) {
+    if (peakStep <= PEAK_TARGET || n >= MAX_WHEEL_EVENTS) {
       w.length = 0;
       w.push(...arr);
       break;
@@ -1338,10 +1525,26 @@ async function chromeInputScroll(params) {
     await cdp(tab.id, "Input.dispatchMouseEvent", {
       type: "mouseWheel", x, y, deltaX: dx, deltaY: dy, pointerType: "mouse",
     });
-    // Sleep one+ frame so IntersectionObserver / rAF samples can run between events.
-    await sleep(rng(22, 48));
+    // dispatchMouseEvent already waits for Chrome to handle each wheel (~100ms per event), so only
+    // a short gap is added. The old 22-48ms sleep plus up to 240 events made 600px take ~25s.
+    await sleep(rng(4, 12));
   }
-  return { input: "chrome", deltaX: totalX, deltaY: totalY, steps: n };
+  // Measure what actually moved and apply any remainder directly: wheels over inputs and similar
+  // content apply only partially (measured: 100px of wheel deltas over an <input> moved 80px).
+  if (!start?.after) return { input: "chrome", deltaX: totalX, deltaY: totalY, steps: n };
+  await sleep(150);
+  const end = await scrollInTab(tab.id, params, totalY, totalX, { apply: false }).catch(() => null);
+  if (!end?.after) return { input: "chrome", deltaX: totalX, deltaY: totalY, steps: n };
+  const movedY = end.after.y - start.after.y;
+  const movedX = end.after.x - start.after.x;
+  const restY = Math.abs(totalY - movedY) >= 2 ? totalY - movedY : 0;
+  const restX = Math.abs(totalX - movedX) >= 2 ? totalX - movedX : 0;
+  const final = (restY || restX) ? await scrollInTab(tab.id, params, restY, restX).catch(() => end) : end;
+  const position = final?.after ?? end.after;
+  return {
+    input: "chrome", deltaX: totalX, deltaY: totalY, steps: n, container: final?.container ?? end.container,
+    wheelMoved: { x: movedX, y: movedY }, corrected: { x: restX, y: restY }, position,
+  };
 }
 
 async function chromeInputTap(params) {
@@ -1641,9 +1844,20 @@ async function fetchWithTimeout(url, options, timeoutMs, label) {
 }
 
 function commandTimeoutMs(action, params) {
-  if (action !== "cdp.call") return COMMAND_TIMEOUT_MS;
+  // Actions with a caller-chosen deadline get that deadline plus grace (capped below the MV3
+  // worker lifetime) so their own precise timeout fires first. Everything else uses the 25s cap.
+  // page.waitFor/page.navigate/full-page screenshots used to be cut off at 25s even when the
+  // caller asked for 60-120s.
+  const requested = Number(params?.timeoutMs);
+  const ownDeadline = (fallback) => Math.min(Number.isFinite(requested) && requested > 0 ? Math.floor(requested) : fallback, CDP_CALL_MAX_TIMEOUT_MS);
+  if (action === "page.waitFor") return Math.max(COMMAND_TIMEOUT_MS, ownDeadline(10_000) + CDP_CALL_GRACE_MS);
+  if (action === "page.navigate") return Math.max(COMMAND_TIMEOUT_MS, ownDeadline(15_000) + CDP_CALL_GRACE_MS);
+  if ((action === "page.screenshot" || action === "page.screenshot.background") && params?.fullPage) return CDP_CALL_MAX_TIMEOUT_MS;
+  if (action !== "cdp.call" && action !== "page.evaluate") return COMMAND_TIMEOUT_MS;
   // Let the inner CDP deadline fire first so callers see "CDP <method> timed out" instead of the
-  // generic command wrapper timeout.
+  // generic command wrapper timeout. page.evaluate may run its CDP call twice (expression form,
+  // then statement form after a SyntaxError); the SyntaxError path returns immediately, so one
+  // deadline plus grace still covers it.
   return Math.max(COMMAND_TIMEOUT_MS, cdpCallTimeoutMs(params) + CDP_CALL_GRACE_MS);
 }
 
@@ -1886,7 +2100,11 @@ async function dispatch(action, params) {
     case "page.console.list":
       return executeInTab(params, listConsoleMessages, [params.clear === true]);
     case "page.network.list":
-      return executeInTab(params, listNetworkRequests, [params.includePreservedRequests === true, params.clear === true]);
+      return executeInTab(params, listNetworkRequests, [params.includePreservedRequests === true, params.clear === true, {
+        filter: typeof params.filter === "string" ? params.filter : "",
+        method: typeof params.method === "string" ? params.method : "",
+        limit: Number(params.limit) > 0 ? Math.floor(Number(params.limit)) : 0,
+      }]);
     case "page.network.get":
       return executeInTab(params, getNetworkRequest, [params.requestId]);
     case "page.waitFor": {
@@ -1894,7 +2112,7 @@ async function dispatch(action, params) {
       // loop in-page with new Function() for expression checks, which fails under strict CSP.
       const tab = await getTabByParams(params);
       await bringToFront(tab, params);
-      const timeoutMs = params.timeoutMs || 10000;
+      const timeoutMs = Math.min(Number(params.timeoutMs) > 0 ? Number(params.timeoutMs) : 10000, CDP_CALL_MAX_TIMEOUT_MS);
       const intervalMs = params.intervalMs || 250;
       const started = Date.now();
       while (Date.now() - started < timeoutMs) {
@@ -1903,7 +2121,7 @@ async function dispatch(action, params) {
           const expr = params.kind === "selector"
             ? `!!document.querySelector(${JSON.stringify(params.value)})`
             : params.value;
-          ok = Boolean(await evaluateInTab({ ...params, expression: expr, foreground: false }));
+          ok = Boolean(await evaluateInTab({ ...params, expression: expr, foreground: false, timeoutMs: undefined }));
         } catch {
           ok = false;
         }
@@ -1938,7 +2156,7 @@ async function dispatch(action, params) {
       // (password managers, autofill, DevTools front-ends) that explain "Detached while handling
       // command" failures. Never creates an automation window. Only the resolved tab's targets are
       // echoed; targets on other tabs are counted, not listed.
-      const hasSelector = params.targetId !== undefined || Boolean(params.urlIncludes) || Boolean(params.titleIncludes);
+      const hasSelector = hasTargetId(params) || Boolean(params.urlIncludes) || Boolean(params.titleIncludes);
       const tab = await getTabByParams(params, { createOwnedTarget: false }).catch((error) => {
         if (hasSelector) throw error;
         return null;
@@ -2034,10 +2252,17 @@ async function formatTab(tab) {
 //     explicit target they operate on an already-owned automation target if one exists, else
 //     throw asking for an explicit target — so e.g. `chrome_tab close` can never silently close
 //     the user's active tab the way it used to, and never spawns a throwaway tab just to close it.
+// Strict-schema models fill omitted optional fields with "" (and numbers with 0). Number("") is 0,
+// so an empty targetId used to resolve to a nonexistent tab 0 instead of the automation tab.
+function hasTargetId(params) {
+  const value = params?.targetId;
+  return value !== undefined && value !== null && String(value).trim() !== "";
+}
+
 async function getTabByParams(params, { createOwnedTarget = true } = {}) {
   const tabs = await chrome.tabs.query({});
   let tab;
-  if (params.targetId !== undefined) {
+  if (hasTargetId(params)) {
     const id = Number(params.targetId);
     tab = await chrome.tabs.get(id).catch(() => null);
     if (!tab?.id) {
@@ -2112,6 +2337,7 @@ const HELPER_FUNCS = [
   resolvePoint,
   dispatchInputEvents,
   setNativeValue,
+  ownDocument,
   normalizeKey,
   isElementVisible,
   occluderAt,
@@ -2197,6 +2423,32 @@ function piEvalStringify(v) {
 // Dedicated executor for page.evaluate. Uses CDP Runtime.evaluate (via cdpEval) which is not
 // subject to the page's CSP, fixing `chrome_evaluate` silently returning null / failing on
 // pages that ship `script-src 'self'` without `'unsafe-eval'` (which blocks `eval`/`new Function`).
+// The returned promise must settle within params.timeoutMs (default CDP_COMMAND_TIMEOUT_MS, max
+// CDP_CALL_MAX_TIMEOUT_MS).
+//
+// A bare "CDP Runtime.evaluate timed out" sent agents into blind retries: the usual cause is
+// timers/requestAnimationFrame awaited in a hidden tab, which Chrome throttles or pauses. Name
+// that cause when the tab is inactive or minimized. The check uses tab/window state only: a CDP
+// visibility probe would queue behind a page that is still busy and hang for another deadline.
+async function explainEvaluateTimeout(error, tab, timeoutMs) {
+  const message = String(error?.message || error);
+  if (!/^CDP Runtime\.evaluate timed out/.test(message)) return error;
+  const fresh = await chrome.tabs.get(tab.id).catch(() => tab);
+  const win = typeof chrome.windows?.get === "function" ? await chrome.windows.get(fresh?.windowId ?? tab.windowId).catch(() => null) : null;
+  const hidden = fresh?.active === false || win?.state === "minimized";
+  const lines = [
+    `chrome_evaluate: the expression did not settle within ${timeoutMs}ms.`,
+    hidden
+      ? `Tab ${tab.id} is hidden because ${hiddenTabReason(fresh, win)}. Chrome throttles setTimeout and pauses requestAnimationFrame in hidden tabs, so timer- or frame-based waits stall.`
+      : "If the page is hidden (covered window, other Space), Chrome throttles setTimeout and pauses requestAnimationFrame, so timer- or frame-based waits stall.",
+    "Use synchronous code (e.g. dispatch events instead of awaiting frames), chrome_wait_for for conditions, or pass a larger timeoutMs (max 120000).",
+    "The script may still be running in the page; its side effects are not undone.",
+  ];
+  const wrapped = new Error(lines.join(" "));
+  wrapped.evaluateTimeout = true;
+  return wrapped;
+}
+
 async function evaluateInTab(params) {
   const tab = await getTabByParams(params);
   await bringToFront(tab, params);
@@ -2207,12 +2459,25 @@ async function evaluateInTab(params) {
   // work without `return`); on a SyntaxError fall back to statement form for multi-statement
   // bodies (loops, var decls, etc), matching the previous new Function() two-form behavior.
   const buildWrapper = (form) => `(async () => { const __s=${stringifySrc}; const __v = await ${form}; return __s(__v); })()`;
-  const exprForm = `(async () => (${expression}))()`;
-  const stmtForm = `(async () => { ${expression} })()`;
+  let exprForm = `(async () => (${expression}))()`;
+  let stmtForm = `(async () => { ${expression} })()`;
+  let wrap = buildWrapper;
+  if (params.awaitPromise === false) {
+    // Fire-and-forget: start the script and return immediately instead of waiting for its promise.
+    wrap = (form) => `(() => { const __s=${stringifySrc}; const __v = ${form}; return __s(__v && typeof __v.then === "function" ? "[Promise started; not awaited]" : __v); })()`;
+    exprForm = `(${expression})`;
+    stmtForm = `(() => { ${expression} })()`;
+  }
+  const evalOpts = { timeoutMs: cdpCallTimeoutMs(params) };
 
-  let res = await cdpEval(tab.id, buildWrapper(exprForm));
-  if (res.exceptionDetails && cdpIsSyntaxError(res.exceptionDetails)) {
-    res = await cdpEval(tab.id, buildWrapper(stmtForm));
+  let res;
+  try {
+    res = await cdpEval(tab.id, wrap(exprForm), undefined, evalOpts);
+    if (res.exceptionDetails && cdpIsSyntaxError(res.exceptionDetails)) {
+      res = await cdpEval(tab.id, wrap(stmtForm), undefined, evalOpts);
+    }
+  } catch (error) {
+    throw await explainEvaluateTimeout(error, tab, evalOpts.timeoutMs);
   }
   if (res.exceptionDetails) {
     throw new Error(`chrome_evaluate failed: ${cdpExceptionText(res.exceptionDetails) || "evaluation failed"}`);
@@ -2535,7 +2800,19 @@ function elementBySelectorOrUid(selector, uid) {
     return element;
   }
   if (selector) {
-    const element = document.querySelector(selector);
+    // Top document first, then same-origin iframes (matches resolveTargetInTab).
+    const walk = (doc, depth) => {
+      const found = doc.querySelector(selector);
+      if (found || depth >= 3) return found;
+      for (const frame of doc.querySelectorAll("iframe,frame")) {
+        let inner = null;
+        try { inner = frame.contentDocument; } catch {}
+        const hit = inner ? walk(inner, depth + 1) : null;
+        if (hit) return hit;
+      }
+      return null;
+    };
+    const element = walk(document, 0);
     if (!element) throw new Error(`No element matches selector: ${selector}`);
     return element;
   }
@@ -3175,8 +3452,18 @@ function dispatchInputEvents(element, data, inputType = "insertText") {
   element.dispatchEvent(new Event("change", { bubbles: true }));
 }
 
+// The document an element lives in: an iframe's document for same-origin frame content, else the top
+// document.
+function ownDocument(element) {
+  const ownView = element?.ownerDocument?.defaultView;
+  return ownView && ownView !== window ? element.ownerDocument : document;
+}
+
 function setNativeValue(element, value) {
-  const prototype = element instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  // Same-origin iframe elements belong to their frame's realm; use its prototypes.
+  const ownView = element.ownerDocument?.defaultView;
+  const R = ownView && ownView !== window ? ownView : { HTMLTextAreaElement, HTMLInputElement };
+  const prototype = element instanceof R.HTMLTextAreaElement ? R.HTMLTextAreaElement.prototype : R.HTMLInputElement.prototype;
   const descriptor = Object.getOwnPropertyDescriptor(prototype, "value");
   if (descriptor?.set) descriptor.set.call(element, value);
   else element.value = value;
@@ -3226,7 +3513,7 @@ async function typeCharacter(element, ch) {
 
   if (element.isContentEditable) {
     // execCommand("insertText") fires its own beforeinput + input. Don't double-dispatch.
-    document.execCommand("insertText", false, ch);
+    ownDocument(element).execCommand("insertText", false, ch);
   } else if ("value" in element) {
     const start = element.selectionStart ?? element.value.length;
     const end = element.selectionEnd ?? element.value.length;
@@ -3289,7 +3576,7 @@ async function fillPage(selector, uid, text, submit) {
   element.focus();
   if (element.isContentEditable) {
     element.textContent = "";
-    document.execCommand("insertText", false, text);
+    ownDocument(element).execCommand("insertText", false, text);
   } else if ("value" in element) {
     setNativeValue(element, text);
     const length = String(text).length;
@@ -3447,15 +3734,29 @@ function listConsoleMessages(clear) {
   return { messages, count: messages.length };
 }
 
-function listNetworkRequests(includePreservedRequests, clear) {
+function listNetworkRequests(includePreservedRequests, clear, options) {
   installPiChromeInstrumentation();
   const state = getPiChromeState();
   const currentUrl = location.href;
-  const requests = state.network
+  const filter = String(options?.filter || "").toLowerCase();
+  const method = String(options?.method || "").toUpperCase();
+  // Summaries only: headers and bodies (often 1-2KB of headers per request) made a 30-request list
+  // exceed the tool output cap. chrome_get_network_request returns the full entry.
+  let requests = state.network
     .filter((request) => includePreservedRequests || request.pageUrl === currentUrl)
-    .map(({ responseBody, ...summary }) => ({ ...summary, hasResponseBody: responseBody !== undefined }));
+    .filter((request) => !filter || String(request.url || "").toLowerCase().includes(filter))
+    .filter((request) => !method || request.method === method)
+    .map(({ responseBody, responseHeaders, responseHeadersText, requestHeaders, requestBody, ...summary }) => ({ ...summary, hasResponseBody: responseBody !== undefined }));
+  const matched = requests.length;
+  const limit = Number(options?.limit) > 0 ? Math.floor(Number(options.limit)) : 0;
+  if (limit && requests.length > limit) requests = requests.slice(-limit);
   if (clear) state.network = [];
-  return { requests, count: requests.length, note: "Captures fetch/XHR after instrumentation is installed. Browser-initiated document/static asset requests are not captured." };
+  return {
+    requests,
+    count: requests.length,
+    ...(matched !== requests.length ? { matched } : {}),
+    note: "Summaries only (no headers/bodies); use chrome_get_network_request for details. Captures fetch/XHR after instrumentation is installed. Browser-initiated document/static asset requests are not captured.",
+  };
 }
 
 function getNetworkRequest(requestId) {
